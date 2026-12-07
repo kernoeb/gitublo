@@ -185,7 +185,7 @@ pub fn overlay(ctx: &Ctx) -> AnyElement {
     })
 }
 
-/// The dim layer and the sheet's box, under the title bar.
+/// The dim layer and the sheet's box, centred with room above it.
 pub fn frame(body: View) -> View {
     view()
         .absolute()
@@ -194,8 +194,9 @@ pub fn frame(body: View) -> View {
         .right(px(0.0))
         .bottom(px(0.0))
         .items_center()
-        .pt(px(44.0))
-        .pb(px(24.0))
+        .justify_center()
+        .pt(px(80.0))
+        .pb(px(48.0))
         .bg(rgb(0).opacity(0.5))
         // Presses on the dim layer go nowhere: a sheet closes with its buttons.
         .on_press(|| {})
