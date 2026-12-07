@@ -14,7 +14,7 @@ use crate::style::{
     ACCENT, AMBER, CHROME, DIM, FG, FG2, FIELD, GREEN, MUTED, PURPLE, RED, TABLE, ago, ago_long, c,
     ca, changed, day_label, hairline, now, plural, tilde, white_a,
 };
-use crate::widgets::{commit_line, dot, label, mono, pill_switch, section, tile};
+use crate::widgets::{commit_line, dot, key_cap, label, mono, pill_switch, section, tile};
 use crate::{Ctx, Focus};
 
 const SIDEBAR_W: f32 = 236.0;
@@ -26,6 +26,12 @@ const SKELETON_ROWS: usize = 30;
 const ALERTS_H: f32 = 86.0;
 const ALERT_SLOTS: usize = 4;
 const MR_W: f32 = 200.0;
+/// The height of a category's header in the list sorted by category.
+const HEADER_H: f32 = 30.0;
+/// The sort switch's "Category" choice.
+const BY_CATEGORY: usize = 2;
+/// A category header's fill: a step above the table's, and opaque.
+const CATEGORY_BG: u32 = 0x24_25_2b;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Filter {
@@ -83,53 +89,111 @@ fn visible_rows(
     prefs: &Prefs,
     mrs: &MergeRequests,
     filter: &Filter,
-    query: &str,
+    matches: Option<&[String]>,
     sort: usize,
 ) -> Vec<usize> {
-    let q = query.trim().to_lowercase();
     let mut rows: Vec<usize> = projects
         .iter()
         .enumerate()
         .filter(|(_, p)| filter.keeps(p, prefs, mrs))
-        .filter(|(_, p)| {
-            q.is_empty()
-                || p.name.to_lowercase().contains(&q)
-                || p.worktrees.iter().any(|w| {
-                    w.branch
-                        .as_deref()
-                        .is_some_and(|b| b.to_lowercase().contains(&q))
-                })
-                || p.last_commit
-                    .as_ref()
-                    .is_some_and(|c| c.subject.to_lowercase().contains(&q))
-        })
+        // While the palette has a query, the projects it matched.
+        .filter(|(_, p)| matches.is_none_or(|m| m.contains(&p.id)))
         .map(|(i, _)| i)
         .collect();
     let last = |i: &usize| projects[*i].last_commit.as_ref().map_or(0, |c| c.time);
     match sort {
         1 => rows.sort_by_key(|i| projects[*i].name.to_lowercase()),
-        2 => rows.sort_by_key(|i| (prefs.category(&projects[*i]).to_lowercase(), -last(i))),
+        BY_CATEGORY => {
+            // The sidebar's order: the largest category first.
+            let order: std::collections::HashMap<String, usize> = prefs
+                .all_categories(projects)
+                .into_iter()
+                .enumerate()
+                .map(|(at, name)| (name.to_lowercase(), at))
+                .collect();
+            let rank = |i: &usize| {
+                let name = prefs.category(&projects[*i]).to_lowercase();
+                order.get(&name).copied().unwrap_or(usize::MAX)
+            };
+            rows.sort_by_key(|i| (rank(i), -last(i)));
+        }
         _ => rows.sort_by_key(|i| -last(i)),
     }
     rows
 }
 
+/// A line of the table: a category's header, or the project at a position in the rows.
+#[derive(Clone, PartialEq)]
+enum Line {
+    Header(String, usize),
+    Row(usize),
+}
+
+/// The table's lines: the rows, with a header before each category when the
+/// list is sorted by category and shows more than one.
+fn lines_of(
+    rows: &[usize],
+    projects: &[Project],
+    prefs: &Prefs,
+    filter: &Filter,
+    sort: usize,
+) -> Vec<Line> {
+    let grouped = sort == BY_CATEGORY && !matches!(filter, Filter::Category(_));
+    if !grouped {
+        return (0..rows.len()).map(Line::Row).collect();
+    }
+    let names = prefs.all_categories(projects);
+    let category = |at: usize| {
+        let own = prefs.category(&projects[rows[at]]);
+        names
+            .iter()
+            .find(|n| n.eq_ignore_ascii_case(own))
+            .cloned()
+            .unwrap_or_else(|| own.to_owned())
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < rows.len() {
+        let name = category(at);
+        let count = (at..rows.len())
+            .take_while(|&i| category(i) == name)
+            .count();
+        out.push(Line::Header(name, count));
+        out.extend((at..at + count).map(Line::Row));
+        at += count;
+    }
+    out
+}
+
+fn line_height(line: Option<&Line>) -> f64 {
+    match line {
+        Some(Line::Header(..)) => f64::from(HEADER_H),
+        _ => f64::from(ROW_H),
+    }
+}
+
 pub fn dashboard(ctx: &Ctx) -> View {
-    let (filter, query, sort) = (ctx.filter, ctx.query, ctx.sort);
+    let (filter, matches, sort) = (ctx.filter, ctx.matches, ctx.sort);
     let (projects, prefs, mrs) = (ctx.projects, ctx.prefs, ctx.mrs);
     let rows = computed(move || {
         let f = filter.get();
-        let q = query.get();
+        let m = matches.get();
         let s = sort.get();
         // Only the "Open merge requests" view depends on them.
-        let rows = |m: &MergeRequests| {
-            prefs.with(|pr| projects.with(|ps| visible_rows(ps, pr, m, &f, &q, s)))
+        let rows = |mr: &MergeRequests| {
+            prefs.with(|pr| {
+                projects.with(|ps| visible_rows(ps, pr, mr, &f, m.as_deref().map(Vec::as_slice), s))
+            })
         };
         Rc::new(if f == Filter::MergeRequests {
             mrs.with(rows)
         } else {
             rows(&MergeRequests::new())
         })
+    });
+    let lines = computed(move || {
+        let (f, s) = (filter.get(), sort.get());
+        rows.with(|r| prefs.with(|pr| projects.with(|ps| Rc::new(lines_of(r, ps, pr, &f, s)))))
     });
     // Placeholders until the first list arrives, from the cache or the scan.
     let progress = ctx.progress;
@@ -141,21 +205,21 @@ pub fn dashboard(ctx: &Ctx) -> View {
         }
     });
     let list = element_ref();
-    bind_keys(ctx, rows, list);
-    reveal_asked(ctx, rows, list);
-    view().flex_1().child(title_bar(ctx, query)).child(
+    bind_keys(ctx, rows, lines, list);
+    reveal_asked(ctx, rows, lines, list);
+    view().flex_1().child(title_bar(ctx)).child(
         view()
             .flex_1()
             .flex_row()
             .min_h(px(0.0))
             .child(sidebar(ctx))
-            .child(main(ctx, rows, skeletons, list)),
+            .child(main(ctx, rows, lines, skeletons, list)),
     )
 }
 
 /// The arrows move the selected row, Enter opens it. They work from the
 /// search field too: type, then pick a project without the mouse.
-fn bind_keys(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, list: ElementRef) {
+fn bind_keys(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, lines: Memo<Rc<Vec<Line>>>, list: ElementRef) {
     let always = KeyOptions {
         when: nsh_core::keymap::When::Always,
         ..KeyOptions::default()
@@ -182,7 +246,7 @@ fn bind_keys(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, list: ElementRef) {
             None => 0,
         };
         selected.set(id_at(next));
-        reveal(list, next);
+        reveal(list, lines, next);
     };
     let repeat = KeyOptions {
         repeat: true,
@@ -200,10 +264,10 @@ fn bind_keys(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, list: ElementRef) {
     on_key_with("enter", always, open_selected);
     on_key("mod+down", open_selected);
     // A new filter, sort or search starts from no selection.
-    let (filter, query, sort) = (ctx.filter, ctx.query, ctx.sort);
+    let (filter, matches, sort) = (ctx.filter, ctx.matches, ctx.sort);
     let first = std::cell::Cell::new(true);
     effect(move || {
-        let _ = (filter.get(), query.get(), sort.get());
+        let _ = (filter.get(), matches.get(), sort.get());
         if !first.replace(false) {
             untracked(|| selected.set(None));
         }
@@ -212,7 +276,12 @@ fn bind_keys(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, list: ElementRef) {
 
 /// Selects the project `ctx.reveal` names once its row is in the list, and
 /// scrolls to it.
-fn reveal_asked(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, list: ElementRef) {
+fn reveal_asked(
+    ctx: &Ctx,
+    rows: Memo<Rc<Vec<usize>>>,
+    lines: Memo<Rc<Vec<Line>>>,
+    list: ElementRef,
+) {
     let (asked, projects, selected) = (ctx.reveal, ctx.projects, ctx.selected);
     effect(move || {
         let Some(id) = asked.get() else { return };
@@ -223,7 +292,7 @@ fn reveal_asked(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, list: ElementRef) {
                 selected.set(Some(id));
                 asked.set(None);
             });
-            reveal(list, at);
+            reveal(list, lines, at);
         }
     });
 }
@@ -236,12 +305,8 @@ pub fn show_project(ctx: &Ctx, id: &str) {
             let Some(i) = ps.iter().position(|p| p.id == id) else {
                 return false;
             };
-            let (f, q, s) = (
-                ctx.filter.get_untracked(),
-                ctx.query.get_untracked(),
-                ctx.sort.get_untracked(),
-            );
-            visible_rows(ps, pr, &MergeRequests::new(), &f, &q, s).contains(&i)
+            let (f, s) = (ctx.filter.get_untracked(), ctx.sort.get_untracked());
+            visible_rows(ps, pr, &MergeRequests::new(), &f, None, s).contains(&i)
         })
     });
     batch(|| {
@@ -250,7 +315,6 @@ pub fn show_project(ctx: &Ctx, id: &str) {
             let hidden = ctx.prefs.with_untracked(|p| p.is_hidden(id));
             ctx.filter
                 .set(if hidden { Filter::Hidden } else { Filter::All });
-            ctx.query.set(String::new());
         }
     });
     // After the list is drawn again, and after a new view has cleared the selection.
@@ -260,23 +324,33 @@ pub fn show_project(ctx: &Ctx, id: &str) {
     });
 }
 
-/// Scrolls the list so the row `at` shows, only when it is out of view.
-fn reveal(list: ElementRef, at: usize) {
+/// Scrolls the list so the project at position `at` of the rows shows, only
+/// when it is out of view. A header stuck at the top covers the row under it.
+fn reveal(list: ElementRef, lines: Memo<Rc<Vec<Line>>>, at: usize) {
+    let lines = lines.get_untracked();
+    let Some(line) = lines.iter().position(|l| *l == Line::Row(at)) else {
+        return;
+    };
+    let grouped = matches!(lines.first(), Some(Line::Header(..)));
+    let y = move |to: usize| -> f64 { lines.iter().take(to).map(|l| line_height(Some(l))).sum() };
     spawn(async move {
         let (Some(pos), Some(size)) = (list.measure_scroll_position().await, list.measure().await)
         else {
             return;
         };
-        let row = f64::from(ROW_H);
-        let top = f64::from(pos.index) * row + f64::from(pos.offset.0);
-        let height = f64::from(size.frame.size.height.0);
-        let index = u32::try_from(at).unwrap_or(u32::MAX);
-        let start = f64::from(index) * row;
-        let end = start + row;
+        let index = usize::try_from(pos.index).unwrap_or(usize::MAX);
+        let stuck = if grouped { HEADER_H } else { 0.0 };
+        let sticky = f64::from(stuck);
+        let top = y(index) + f64::from(pos.offset.0) + sticky;
+        let height = f64::from(size.frame.size.height.0) - sticky;
+        let start = y(line);
+        let end = start + f64::from(ROW_H);
+        let target = u32::try_from(line).unwrap_or(u32::MAX);
         if start < top {
-            list.scroll_to_index(index, percentage(0.0), Points(0.0), false);
+            // A positive offset leaves room above the row for the stuck header.
+            list.scroll_to_index(target, percentage(0.0), Points(stuck), false);
         } else if end > top + height {
-            list.scroll_to_index(index, percentage(1.0), Points(0.0), false);
+            list.scroll_to_index(target, percentage(1.0), Points(0.0), false);
         }
     });
 }
@@ -298,22 +372,10 @@ fn status_text(ctx: &Ctx) -> String {
     }
 }
 
-fn title_bar(ctx: &Ctx, query: Signal<String>) -> View {
+fn title_bar(ctx: &Ctx) -> View {
     let status = ctx.clone();
     let progress = ctx.progress;
-    let field = ctx.search_field;
-    // Escape clears the field, then leaves it. The field's own listener: a
-    // focused text field keeps Escape from the app's key bindings.
-    let escape = move |key: &str| {
-        if key != "Escape" {
-            return;
-        }
-        if query.with_untracked(String::is_empty) {
-            field.blur();
-        } else {
-            query.set(String::new());
-        }
-    };
+    let palette = ctx.palette;
     view()
         .h(px(44.0))
         .flex_none()
@@ -340,28 +402,13 @@ fn title_bar(ctx: &Ctx, query: Signal<String>) -> View {
                 .rounded(px(7.0))
                 .bg(c(FIELD))
                 .window_drag(false)
+                .cursor(Cursor::Pointer)
+                .hover(|s| s.border_color(white_a(0.18)))
+                .on_press(move || palette.set(true))
+                .test_id("search-box")
                 .child(icons::search(14.0, c(MUTED)))
-                .child(
-                    input()
-                        .element_ref(&field)
-                        .on_key_press(escape)
-                        .flex_1()
-                        .text_size(px(13.0))
-                        .text_color(c(FG))
-                        .value(move || query.get())
-                        .placeholder("Search projects, branches, commits")
-                        .placeholder_color(rgb(MUTED).to_hsla())
-                        .on_change(move |t: &str| query.set(t.to_owned())),
-                )
-                .child(
-                    text(key_label("mod+k"))
-                        .text_size(px(11.0))
-                        .text_color(c(DIM))
-                        .px(px(5.0))
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(white_a(0.10)),
-                ),
+                .child(label("Search…", 13.0, MUTED).flex_1())
+                .child(key_cap("mod+k")),
         )
         .child(view().flex_1())
         .child(
@@ -582,6 +629,7 @@ fn new_category(ctx: &Ctx) -> View {
                 .child(label("New category", 13.0, DIM).flex_1());
         }
         let ctx = ctx.clone();
+        let field = element_ref();
         view()
             .h(px(30.0))
             .mx(px(4.0))
@@ -591,8 +639,13 @@ fn new_category(ctx: &Ctx) -> View {
             .border_color(ca(ACCENT, 0.6))
             .rounded(px(6.0))
             .bg(c(FIELD))
+            .cursor(Cursor::Text)
+            .on_press(move || field.focus())
+            .test_id("new-category-box")
             .child(
                 input()
+                    .element_ref(&field)
+                    .test_id("new-category")
                     .text_size(px(13.0))
                     .text_color(c(FG))
                     .placeholder("Category name")
@@ -720,7 +773,7 @@ fn alerts(projects: &[Project], prefs: &Prefs, mrs: &MergeRequests) -> Vec<Alert
                 title: format!("{} · {}", p.name, m.reference()),
                 detail: m.title.clone(),
                 project: p.id.clone(),
-                focus: Some(Focus {
+                focus: Some(Focus::MergeRequest {
                     branch: m.source_branch.clone(),
                     number: m.number,
                 }),
@@ -891,7 +944,13 @@ fn all_clear() -> View {
         .child(label("Nothing needs attention", 13.0, MUTED))
 }
 
-fn main(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, skeletons: Memo<usize>, list: ElementRef) -> View {
+fn main(
+    ctx: &Ctx,
+    rows: Memo<Rc<Vec<usize>>>,
+    lines: Memo<Rc<Vec<Line>>>,
+    skeletons: Memo<usize>,
+    list: ElementRef,
+) -> View {
     let (projects, prefs, mrs, progress) = (ctx.projects, ctx.prefs, ctx.mrs, ctx.progress);
     let card_ctx = ctx.clone();
     let summary_text = move || {
@@ -960,7 +1019,7 @@ fn main(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, skeletons: Memo<usize>, list: Ele
                 )),
         )
         .child(alert_cards)
-        .child(table(ctx, rows, skeletons, list))
+        .child(table(ctx, rows, lines, skeletons, list))
 }
 
 /// Column widths, as the mockup's grid: flexible name and commit columns.
@@ -1020,19 +1079,14 @@ fn columns<
 fn table(
     ctx: &Ctx,
     rows: Memo<Rc<Vec<usize>>>,
+    lines: Memo<Rc<Vec<Line>>>,
     skeletons: Memo<usize>,
     list_ref: ElementRef,
 ) -> View {
     let head = |s: &'static str| label(s, 11.0, DIM).font_weight(FontWeight::SEMIBOLD);
     let ctx = ctx.clone();
-    let (open, selected) = (ctx.open, ctx.selected);
-    let (projects, prefs, mrs) = (ctx.projects, ctx.prefs, ctx.mrs);
-    let id_at = move |at: usize| {
-        let i = rows.with_untracked(|r| r.get(at).copied())?;
-        projects.with_untracked(|ps| ps.get(i).map(|p| p.id.clone()))
-    };
     let empty = dynamic(move || {
-        let nothing = rows.with(|r| r.is_empty()) && skeletons.get() == 0;
+        let nothing = lines.with(|r| r.is_empty()) && skeletons.get() == 0;
         nothing.then(|| {
             view().flex_1().items_center().justify_center().child(label(
                 "No projects match",
@@ -1041,60 +1095,52 @@ fn table(
             ))
         })
     });
-    let make_list = move |ctx: Ctx| {
+    // Where the category headers are: they stick to the top while scrolled past.
+    let headers = computed(move || {
+        lines.with(|l| {
+            l.iter()
+                .enumerate()
+                .filter(|(_, l)| matches!(l, Line::Header(..)))
+                .map(|(at, _)| at)
+                .collect::<Vec<usize>>()
+        })
+    });
+    let make_list = move |ctx: Ctx, sticky: Vec<usize>| {
         virtual_list(
-            move || rows.with(|r| r.len()) + skeletons.get(),
+            move || lines.with(|r| r.len()) + skeletons.get(),
             move |at| {
-                let menu_ctx = ctx.clone();
-                view()
-                    .h(px(ROW_H))
-                    .border_b_1()
-                    .border_color(white_a(0.05))
-                    .cursor(Cursor::Pointer)
-                    .bg(move || {
-                        let on = selected.with(|s| {
-                            s.as_ref()
-                                .is_some_and(|s| id_at(at.index()).as_ref() == Some(s))
-                        });
-                        if on { ca(ACCENT, 0.14) } else { white_a(0.0) }
-                    })
-                    .hover(|s| s.bg(white_a(0.04)))
-                    .test_id(&format!("row-{}", at.index()))
-                    .on_press(move || {
-                        if let Some(id) = id_at(at.index()) {
-                            open.set(Some(id));
+                let ctx = ctx.clone();
+                dynamic(move || {
+                    let line = lines.with(|l| l.get(at.index()).cloned());
+                    Some(match line {
+                        Some(Line::Header(name, count)) => {
+                            let icon = ctx.projects.with(|ps| category_icon(&name, ps));
+                            category_header(&name, count, icon)
                         }
+                        Some(Line::Row(_)) => line_row(&ctx, rows, lines, at.index()),
+                        None => view()
+                            .h(px(ROW_H))
+                            .border_b_1()
+                            .border_color(white_a(0.05))
+                            .child(skeleton_row(at.index())),
                     })
-                    .on_context_menu(move |_: &ContextMenuEvent| {
-                        if let Some(id) = id_at(at.index()) {
-                            project_menu(&menu_ctx, &id);
-                        }
-                    })
-                    .child(dynamic(move || {
-                        let index = rows.with(|r| r.get(at.index()).copied());
-                        Some(match index {
-                            Some(i) => projects.with(|ps| {
-                                let p = &ps[i];
-                                let favourite = prefs.with(|pr| pr.is_favourite(&p.id));
-                                let mr = mrs.with(|m| mr_cell(p, m));
-                                project_row(p, favourite, prefs, mr)
-                            }),
-                            None => skeleton_row(at.index()),
-                        })
-                    }))
+                })
             },
         )
         .estimated_item_size(px(ROW_H))
         .initial_scroll_index(0)
+        .sticky_header_indices(sticky)
         .element_ref(&list_ref)
         .flex_1()
     };
-    // Made again on a new filter or sort, so the list starts at its top row.
+    // Made again on a new filter or sort, so the list starts at its top row,
+    // and when the headers move: their places are fixed in the list.
     let (filter, sort) = (ctx.filter, ctx.sort);
     let list = dynamic(move || {
         let _ = (filter.get(), sort.get());
+        let sticky = headers.get();
         let ctx = ctx.clone();
-        untracked(move || make_list(ctx))
+        untracked(move || make_list(ctx, sticky))
     });
     view()
         .flex_1()
@@ -1118,6 +1164,78 @@ fn table(
         ))
         .child(empty)
         .child(view().flex_1().min_h(px(0.0)).child(list))
+}
+
+/// The line before a category's projects, when the list is sorted by category.
+/// Opaque, as it sticks over the rows that scroll under it.
+fn category_header(name: &str, count: usize, icon: Svg) -> View {
+    view()
+        .h(px(HEADER_H))
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(16.0))
+        .bg(c(CATEGORY_BG))
+        .border_t_1()
+        .border_b_1()
+        .border_color(hairline())
+        .test_id(&format!("category-{name}"))
+        .child(icon)
+        .child(
+            label(name.to_owned(), 12.0, FG2)
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate()
+                .flex_shrink(1.0)
+                .min_w(px(0.0)),
+        )
+        .child(label(plural(count, "project", "projects"), 11.0, DIM).flex_none())
+}
+
+/// A project's line of the table, at line `at`.
+fn line_row(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, lines: Memo<Rc<Vec<Line>>>, at: usize) -> View {
+    let (open, selected) = (ctx.open, ctx.selected);
+    let (projects, prefs, mrs) = (ctx.projects, ctx.prefs, ctx.mrs);
+    let id_at = move || {
+        let Some(Line::Row(r)) = lines.with_untracked(|l| l.get(at).cloned()) else {
+            return None;
+        };
+        let i = rows.with_untracked(|rs| rs.get(r).copied())?;
+        projects.with_untracked(|ps| ps.get(i).map(|p| p.id.clone()))
+    };
+    let menu_ctx = ctx.clone();
+    view()
+        .h(px(ROW_H))
+        .border_b_1()
+        .border_color(white_a(0.05))
+        .cursor(Cursor::Pointer)
+        .bg(move || {
+            let on = selected.with(|s| s.as_ref().is_some_and(|s| id_at().as_ref() == Some(s)));
+            if on { ca(ACCENT, 0.14) } else { white_a(0.0) }
+        })
+        .hover(|s| s.bg(white_a(0.04)))
+        .test_id(&format!("row-{at}"))
+        .on_press(move || {
+            if let Some(id) = id_at() {
+                open.set(Some(id));
+            }
+        })
+        .on_context_menu(move |_: &ContextMenuEvent| {
+            if let Some(id) = id_at() {
+                project_menu(&menu_ctx, &id);
+            }
+        })
+        .child(dynamic(move || {
+            let index = lines.with(|l| match l.get(at) {
+                Some(Line::Row(r)) => rows.with(|rs| rs.get(*r).copied()),
+                _ => None,
+            })?;
+            Some(projects.with(|ps| {
+                let p = &ps[index];
+                let favourite = prefs.with(|pr| pr.is_favourite(&p.id));
+                let mr = mrs.with(|m| mr_cell(p, m));
+                project_row(p, favourite, prefs, mr)
+            }))
+        }))
 }
 
 fn bar(w: f32, h: f32) -> View {
@@ -1242,7 +1360,14 @@ fn project_row(p: &Project, favourite: bool, prefs: Signal<Prefs>, mr: View) -> 
                 cm.scope.as_deref(),
                 &cm.subject,
             ))
-            .child(label(ago(cm.time), 12.0, DIM).flex_none()),
+            // A fixed slot, so subjects end and times line up at the same x on every row.
+            .child(
+                label(ago(cm.time), 12.0, DIM)
+                    .tabular_nums()
+                    .text_right()
+                    .w(px(56.0))
+                    .flex_none(),
+            ),
         None => view().child(label("No commits", 12.0, DIM)),
     };
     let bars = view()

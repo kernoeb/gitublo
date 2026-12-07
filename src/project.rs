@@ -12,19 +12,20 @@ use gitublo_core::{
 };
 use nsh_base::{DiffInline, DiffLayout, DiffView, DiffViewApi, DiffViewClasses, diff_view};
 use nsh_core::element::desktop::title_bar as window_title_bar;
+use nsh_core::element::input;
 use nsh_core::prelude::*;
 
-use crate::Ctx;
 use crate::data::{self, BIG, Big, Changes, Diff};
 use crate::icons;
-use crate::merge_requests::{mr_line, of_branch, open_in_browser, panel, site};
+use crate::merge_requests::{mr_line, of_branch, open_in_browser, panel, shown_mr, site};
 use crate::style::{
-    ACCENT, AMBER, BG, CHROME, DIM, FG, FG2, GREEN, MONO, MUTED, RED, ago_long, c, ca, changed,
-    day_label, format_size, hairline, plural, tilde, white_a,
+    ACCENT, AMBER, BG, CHROME, DIM, FG, FG2, FIELD, GREEN, MONO, MUTED, RED, ago_long, c, ca,
+    changed, day_label, format_size, hairline, plural, tilde, white_a,
 };
 use crate::widgets::{
-    avatars, commit_line, label, mono, outline_button, pill_switch, section, tile,
+    avatars, commit_line, key_button, label, mono, outline_button, pill_switch, section, tile,
 };
+use crate::{Ctx, Focus};
 
 #[derive(Clone)]
 enum Load<T> {
@@ -76,7 +77,7 @@ pub fn project_screen(ctx: &Ctx, id: &str) -> View {
     };
     // By path: a reload can add, drop or reorder linked worktrees.
     let worktree = signal(None::<PathBuf>);
-    let state = mr_state(ctx, id, worktree);
+    let state = mr_state(ctx, id);
     let MrState {
         mrs, tab, chosen, ..
     } = state;
@@ -105,19 +106,25 @@ pub fn project_screen(ctx: &Ctx, id: &str) -> View {
     let commits = signal(Load::<Rc<Vec<Commit>>>::Loading);
     let shown = signal(Shown::Working(None));
     let path_changed = computed(move || key.with(|k| k.as_ref().map(|k| k.path.clone())));
-    // A new worktree resets the selection; a reload of the same one keeps it.
-    let first = Cell::new(true);
-    effect(move || {
-        path_changed.get();
-        untracked(|| shown.set(Shown::Working(None)));
-        // The first run keeps the merge request a card asked for.
-        if !first.replace(false) {
-            untracked(|| chosen.set(None));
-        }
-    });
+    let controls = Controls {
+        project,
+        worktree,
+        tab,
+        chosen,
+        shown,
+        inline: state.inline,
+        layout: state.layout,
+        has_mrs: computed(move || mrs.with(|l| !l.is_empty())),
+        pending: signal(None),
+        reveal: signal(None),
+    };
+    controls.start(ctx, path_changed);
     load_worktree(key, changes, commits);
     let rows = Rc::new(RefCell::new(HashMap::new()));
     let history_list = element_ref();
+    reveal_commit(controls.reveal, commits, &rows, history_list);
+    let query = search_query(controls.reveal);
+    changes_tab_without_mr(path_changed, key, state);
     bind_keys(
         ctx,
         Keys {
@@ -129,6 +136,7 @@ pub fn project_screen(ctx: &Ctx, id: &str) -> View {
             state,
             rows: rows.clone(),
             history_list,
+            query,
         },
     );
     let exists = computed(move || project.with(Option::is_some));
@@ -139,7 +147,13 @@ pub fn project_screen(ctx: &Ctx, id: &str) -> View {
                 .flex_row()
                 .min_h(px(0.0))
                 .child(aside(project, worktree, key, changes, shown, (mrs, tab)))
-                .child(history(key, commits, shown, (rows.clone(), history_list)))
+                .child(history(
+                    key,
+                    commits,
+                    shown,
+                    query,
+                    (rows.clone(), history_list),
+                ))
                 .child(diff_panel(key, changes, commits, shown, state))
         })
     });
@@ -148,16 +162,186 @@ pub fn project_screen(ctx: &Ctx, id: &str) -> View {
         .child(dynamic({
             let ctx = ctx.clone();
             move || match project.get() {
-                Some(p) => title_bar(&ctx, &p),
+                Some(p) => title_bar(&ctx, &p, key, mrs),
                 None => title_bar_gone(&ctx),
             }
         }))
         .child(body)
 }
 
-/// The project's merge requests, and what the diff column shows of them. A
-/// card of "Needs attention" asks for one merge request and its worktree.
-fn mr_state(ctx: &Ctx, id: &str, worktree: Signal<Option<PathBuf>>) -> MrState {
+/// What the palette changes on the open project screen.
+#[derive(Clone, Copy)]
+pub(crate) struct Controls {
+    project: Memo<Option<Project>>,
+    worktree: Signal<Option<PathBuf>>,
+    tab: Signal<usize>,
+    chosen: Signal<Option<u64>>,
+    shown: Signal<Shown>,
+    pub inline: Signal<usize>,
+    pub layout: Signal<usize>,
+    has_mrs: Memo<bool>,
+    /// What to show once the worktree asked for is on screen.
+    pending: Signal<Option<Pending>>,
+    /// A commit to scroll the history to once it has loaded.
+    reveal: Signal<Option<String>>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Pending {
+    path: PathBuf,
+    shown: Shown,
+    chosen: Option<u64>,
+}
+
+impl Controls {
+    /// Shows a worktree, a merge request or a commit of this project.
+    pub fn show(&self, focus: Focus) {
+        let Some(p) = self.project.get_untracked() else {
+            return;
+        };
+        let main = p.worktrees.first().map(|w| w.path.clone());
+        let (path, tab, shown, chosen) = match focus {
+            Focus::Worktree(path) => (Some(path), 0, Shown::Working(None), None),
+            Focus::MergeRequest { branch, number } => {
+                let path = p
+                    .worktrees
+                    .iter()
+                    .find(|w| w.branch.as_deref() == Some(branch.as_str()))
+                    .map(|w| w.path.clone());
+                (path.or(main), 1, Shown::Working(None), Some(number))
+            }
+            Focus::Commit(sha) => {
+                self.reveal.set(Some(sha.clone()));
+                (main, 0, Shown::Commit(sha), None)
+            }
+        };
+        let Some(path) = path else { return };
+        // The effect on a new worktree takes it; on the same one, nothing runs.
+        self.pending.set(Some(Pending {
+            path: path.clone(),
+            shown: shown.clone(),
+            chosen,
+        }));
+        batch(|| {
+            self.worktree.set(Some(path));
+            self.tab.set(tab);
+            self.shown.set(shown);
+            self.chosen.set(chosen);
+        });
+    }
+
+    /// Resets the selection on a new worktree, takes the focus asked for, and
+    /// lets the palette reach this screen while it shows.
+    fn start(&self, ctx: &Ctx, path_changed: Memo<Option<PathBuf>>) {
+        // A new worktree resets the selection, unless a focus asked for this
+        // one; a reload of the same worktree keeps it.
+        let this = *self;
+        effect(move || {
+            let path = path_changed.get();
+            let pending = untracked(|| this.pending.get());
+            untracked(|| this.pending.set(None));
+            let (next, number) = match pending {
+                Some(p) if Some(&p.path) == path.as_ref() => (p.shown, p.chosen),
+                _ => (Shown::Working(None), None),
+            };
+            untracked(|| {
+                this.shown.set(next);
+                this.chosen.set(number);
+            });
+        });
+        if let Some(focus) = ctx.focus.take() {
+            self.show(focus);
+        }
+        *ctx.screen.borrow_mut() = Some(*self);
+        {
+            let (screen, pending) = (ctx.screen.clone(), self.pending);
+            cleanup(move || {
+                let mut screen = screen.borrow_mut();
+                if screen.is_some_and(|s| s.pending == pending) {
+                    *screen = None;
+                }
+            });
+        }
+    }
+
+    pub fn toggle_mr_panel(&self) {
+        if self.has_mrs.get_untracked() {
+            self.tab.update(|t| *t = 1 - *t);
+        }
+    }
+}
+
+/// Scrolls the history to the commit `reveal` names once the list has it.
+fn reveal_commit(
+    reveal: Signal<Option<String>>,
+    commits: Signal<Load<Rc<Vec<Commit>>>>,
+    rows: &CommitRows,
+    list: ElementRef,
+) {
+    let rows = rows.clone();
+    effect(move || {
+        let Some(sha) = reveal.get() else { return };
+        let Load::Ready(found) = commits.get() else {
+            return;
+        };
+        let Some(at) = found.iter().position(|c| c.sha == sha) else {
+            return;
+        };
+        untracked(|| reveal.set(None));
+        let row = rows.borrow().get(&sha).copied();
+        // After the list has drawn its rows.
+        set_timeout(Duration::from_millis(30), move || match row {
+            Some(row) => {
+                let mut options = RevealOptions::default();
+                options.vertical = ScrollAlignment::Nearest;
+                options.animated = false;
+                row.reveal(options);
+            }
+            None => list.scroll_to_index(
+                u32::try_from(at).unwrap_or(u32::MAX),
+                percentage(0.5),
+                Points(0.0),
+                false,
+            ),
+        });
+    });
+}
+
+/// The history's search. A commit to reveal must not hide behind it.
+fn search_query(reveal: Signal<Option<String>>) -> Signal<String> {
+    let query = signal(String::new());
+    effect(move || {
+        if reveal.with(Option::is_some) {
+            untracked(|| query.set(String::new()));
+        }
+    });
+    query
+}
+
+/// A worktree whose branch has no merge request opens on its changes, unless
+/// one was asked for.
+fn changes_tab_without_mr(
+    path_changed: Memo<Option<PathBuf>>,
+    key: Memo<Option<WorktreeKey>>,
+    state: MrState,
+) {
+    effect(move || {
+        path_changed.get();
+        untracked(|| {
+            if state.chosen.get().is_some() {
+                return;
+            }
+            let branch = key.with(|k| k.as_ref().and_then(|k| k.branch.clone()));
+            let own = branch.is_some_and(|b| state.mrs.with(|l| of_branch(l, &b).is_some()));
+            if !own {
+                state.tab.set(0);
+            }
+        });
+    });
+}
+
+/// The project's merge requests, and what the diff column shows of them.
+fn mr_state(ctx: &Ctx, id: &str) -> MrState {
     let mrs = {
         let (id, mrs) = (id.to_owned(), ctx.mrs);
         computed(move || Rc::new(mrs.with(|m| m.get(&id).cloned().unwrap_or_default())))
@@ -165,17 +349,6 @@ fn mr_state(ctx: &Ctx, id: &str, worktree: Signal<Option<PathBuf>>) -> MrState {
     // 0: the changes, 1: the merge requests.
     let tab = signal(0usize);
     let chosen = signal(None::<u64>);
-    if let Some(focus) = ctx.focus.take() {
-        let path = ctx.project(id).and_then(|p| {
-            p.worktrees
-                .iter()
-                .find(|w| w.branch.as_deref() == Some(focus.branch.as_str()))
-                .map(|w| w.path.clone())
-        });
-        worktree.set(path);
-        tab.set(1);
-        chosen.set(Some(focus.number));
-    }
     let kind = ctx
         .project(id)
         .and_then(|p| p.remote.map(|r| r.kind))
@@ -270,7 +443,12 @@ fn title_bar_gone(ctx: &Ctx) -> View {
         .child(label("This repository is no longer there", 13.0, DIM))
 }
 
-fn title_bar(ctx: &Ctx, p: &Project) -> View {
+fn title_bar(
+    ctx: &Ctx,
+    p: &Project,
+    key: Memo<Option<WorktreeKey>>,
+    mrs: Memo<Rc<Vec<MergeRequest>>>,
+) -> View {
     let mut facts = Vec::new();
     if let Some(tag) = &p.latest_tag {
         facts.push(format!(
@@ -282,10 +460,17 @@ fn title_bar(ctx: &Ctx, p: &Project) -> View {
     if p.stashes > 0 {
         facts.push(plural(p.stashes as usize, "stash", "stashes"));
     }
+    // The selected worktree's merge request if it has one, as `mod+o` opens.
     let remote = p.remote.clone().map(|r| {
-        let url = r.web_url.clone();
-        outline_button(format!("Open in {}", site(r.kind)), move || {
-            open_in_browser(url.clone());
+        dynamic(move || {
+            let branch = key.with(|k| k.as_ref().and_then(|k| k.branch.clone()));
+            let list = mrs.get();
+            let mr = branch.and_then(|b| of_branch(&list, &b).cloned());
+            let (title, url) = match mr {
+                Some(m) => (format!("Open {} in {}", m.reference(), site(r.kind)), m.url),
+                None => (format!("Open in {}", site(r.kind)), r.web_url.clone()),
+            };
+            key_button(title, "mod+o", move || open_in_browser(url.clone()))
         })
     });
     let star = {
@@ -564,11 +749,19 @@ fn history(
     key: Memo<Option<WorktreeKey>>,
     commits: Signal<Load<Rc<Vec<Commit>>>>,
     shown: Signal<Shown>,
+    query: Signal<String>,
     (refs, list_ref): (CommitRows, ElementRef),
 ) -> View {
+    let found = computed(move || match commits.get() {
+        Load::Ready(all) => {
+            let q = query.get();
+            Some((visible(&all, &q), all.len()))
+        }
+        _ => None,
+    });
     let list =
         dynamic(move || {
-            let commits = match commits.get() {
+            let all = match commits.get() {
                 Load::Loading => {
                     return Some(
                         view()
@@ -579,12 +772,22 @@ fn history(
                 Load::Failed(e) => return Some(view().p(px(14.0)).child(label(e, 12.0, RED))),
                 Load::Ready(c) => c,
             };
-            if commits.is_empty() {
+            if all.is_empty() {
                 return Some(view().p(px(14.0)).child(label("No commits yet", 12.0, DIM)));
             }
+            let picked = found.get().map(|(v, _)| v).unwrap_or_default();
+            if picked.is_empty() {
+                return Some(
+                    view()
+                        .p(px(14.0))
+                        .child(label("No commit matches", 12.0, DIM)),
+                );
+            }
+            let commits = all;
             let mut rows = Vec::new();
             let mut last_day = String::new();
-            for (i, cm) in commits.iter().enumerate() {
+            for i in picked {
+                let cm = &commits[i];
                 let day = day_label(cm.time);
                 let starts = day != last_day;
                 last_day.clone_from(&day);
@@ -631,6 +834,23 @@ fn history(
                 ),
             )
         });
+    view()
+        .w(px(380.0))
+        .flex_none()
+        .border_r_1()
+        .border_color(hairline())
+        .overflow_hidden()
+        .child(history_header(key, found, query))
+        .child(commit_search(query))
+        .child(view().flex_1().min_h(px(0.0)).child(list))
+}
+
+/// "History", the branch, and "N of M" while a search is on.
+fn history_header(
+    key: Memo<Option<WorktreeKey>>,
+    found: Memo<Option<(Vec<usize>, usize)>>,
+    query: Signal<String>,
+) -> View {
     let branch = move || {
         key.with(|k| {
             k.as_ref()
@@ -639,31 +859,112 @@ fn history(
         .unwrap_or_default()
     };
     view()
-        .w(px(380.0))
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .h(px(41.0))
         .flex_none()
-        .border_r_1()
+        .px(px(14.0))
+        .border_b_1()
         .border_color(hairline())
-        .overflow_hidden()
+        .child(label("History", 13.0, FG).font_weight(FontWeight::SEMIBOLD))
+        .child(
+            text(branch)
+                .font_family(MONO)
+                .text_size(px(12.0))
+                .text_color(c(DIM))
+                .truncate()
+                .flex_1()
+                .min_w(px(0.0)),
+        )
+        .child(
+            text(move || match found.get() {
+                Some((v, all)) if !query.with(|q| q.trim().is_empty()) => {
+                    format!("{} of {all}", v.len())
+                }
+                _ => String::new(),
+            })
+            .text_size(px(12.0))
+            .text_color(c(MUTED))
+            .flex_none(),
+        )
+}
+
+/// Whether every word of `query` is in the commit's subject, scope, type,
+/// authors or sha, ignoring case.
+fn matches(cm: &Commit, query: &str) -> bool {
+    let fields = [
+        cm.subject.to_lowercase(),
+        cm.scope.as_deref().unwrap_or_default().to_lowercase(),
+        cm.kind.as_deref().unwrap_or_default().to_lowercase(),
+        cm.authors.join(" ").to_lowercase(),
+        cm.sha.to_lowercase(),
+    ];
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| fields.iter().any(|f| f.contains(word)))
+}
+
+/// The commits the search keeps, by index; all of them for an empty search.
+fn visible(all: &[Commit], query: &str) -> Vec<usize> {
+    all.iter()
+        .enumerate()
+        .filter(|(_, cm)| matches(cm, query))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The search field over the history. The input fills the whole box, so a
+/// press anywhere in it gives the keyboard; the icon lets presses through.
+fn commit_search(query: Signal<String>) -> View {
+    let field = element_ref();
+    let escape = crate::keys::field_escape(query, field);
+    view()
+        .flex_none()
+        .px(px(10.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(hairline())
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .h(px(41.0))
-                .flex_none()
-                .px(px(14.0))
-                .border_b_1()
-                .border_color(hairline())
-                .child(label("History", 13.0, FG).font_weight(FontWeight::SEMIBOLD))
+                .relative()
+                .h(px(28.0))
+                .border_1()
+                .border_color(white_a(0.10))
+                .rounded(px(7.0))
+                .bg(c(FIELD))
+                .test_id("commit-search-box")
                 .child(
-                    text(branch)
-                        .font_family(MONO)
-                        .text_size(px(12.0))
-                        .text_color(c(DIM))
-                        .truncate(),
+                    input()
+                        .element_ref(&field)
+                        .on_key_press(escape)
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .bottom(px(0.0))
+                        .pl(px(30.0))
+                        .pr(px(10.0))
+                        .text_size(px(13.0))
+                        .text_color(c(FG))
+                        .value(move || query.get())
+                        .placeholder("Search commits")
+                        .placeholder_color(rgb(MUTED).to_hsla())
+                        .test_id("commit-search")
+                        .on_change(move |t: &str| query.set(t.to_owned())),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .left(px(10.0))
+                        .justify_center()
+                        .pointer_events(PointerEvents::None)
+                        .child(icons::search(13.0, c(MUTED))),
                 ),
         )
-        .child(view().flex_1().min_h(px(0.0)).child(list))
 }
 
 /// A commit in the history: its subject, authors, age and short sha.
@@ -778,7 +1079,7 @@ fn diff_panel(
                 .right(px(0.0))
                 .bottom(px(0.0))
                 .bg(c(BG))
-                .child(panel(&mrs.get(), chosen, branch.get().as_deref()))
+                .child(panel(&mrs.get(), chosen, branch.get().as_deref(), kind))
         })
     });
     view()
@@ -1127,6 +1428,7 @@ struct Keys {
     state: MrState,
     rows: CommitRows,
     history_list: ElementRef,
+    query: Signal<String>,
 }
 
 /// The project screen's keys. The arrows and Escape wait while a text field
@@ -1137,7 +1439,11 @@ fn bind_keys(ctx: &Ctx, k: Keys) {
         ..KeyOptions::default()
     };
     let open = ctx.open;
-    on_key_with("escape", not_editing, move |_| open.set(None));
+    on_key_with("escape", not_editing, move |_| {
+        if !crate::keys::escape_was_for_a_field() {
+            open.set(None);
+        }
+    });
     let Keys {
         project,
         worktree,
@@ -1147,11 +1453,15 @@ fn bind_keys(ctx: &Ctx, k: Keys) {
         state,
         rows,
         history_list,
+        query,
     } = k;
     let step = Rc::new(move |down: bool| {
-        let Load::Ready(list) = commits.get_untracked() else {
+        let Load::Ready(all) = commits.get_untracked() else {
             return;
         };
+        // The arrows walk the commits the search keeps.
+        let list: Vec<&Commit> =
+            query.with_untracked(|q| visible(&all, q).into_iter().map(|i| &all[i]).collect());
         if list.is_empty() {
             return;
         }
@@ -1219,11 +1529,28 @@ fn bind_keys(ctx: &Ctx, k: Keys) {
         }
     });
     let ctx = ctx.clone();
-    on_key("mod+o", move |_| {
-        let Some(p) = project.get_untracked() else {
-            return;
-        };
-        let branch = key.with_untracked(|k| k.as_ref().and_then(|k| k.branch.clone()));
-        crate::keys::open_online(&ctx, &p, branch.as_deref());
+    on_key("mod+o", move |_| open_online(&ctx, project, key, state));
+}
+
+/// `mod+o`: on the merge request tab, the one on show, as its button opens;
+/// else the worktree's merge request, or the project.
+fn open_online(
+    ctx: &Ctx,
+    project: Memo<Option<Project>>,
+    key: Memo<Option<WorktreeKey>>,
+    state: MrState,
+) {
+    let Some(p) = project.get_untracked() else {
+        return;
+    };
+    let branch = key.with_untracked(|k| k.as_ref().and_then(|k| k.branch.clone()));
+    let picked = (state.tab.get_untracked() == 1).then(|| {
+        state.mrs.with_untracked(|l| {
+            shown_mr(l, state.chosen.get_untracked(), branch.as_deref()).map(|m| m.url.clone())
+        })
     });
+    match picked.flatten() {
+        Some(url) => open_in_browser(url),
+        None => crate::keys::open_online(ctx, &p, branch.as_deref()),
+    }
 }

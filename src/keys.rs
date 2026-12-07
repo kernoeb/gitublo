@@ -28,7 +28,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "Everywhere",
         &[
-            ("mod+k", "Search projects"),
+            (
+                "mod+k",
+                "Search everything. On the list, it filters the table too",
+            ),
             ("mod+r", "Refresh now"),
             ("mod+1", "Pick a view, 1 to 6"),
             ("mod+o", "Open the merge request, or the project online"),
@@ -36,11 +39,20 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "Search",
+        &[
+            ("up|down", "Move the selection"),
+            ("enter", "Open the result"),
+            ("mod+enter", "Open it on GitLab or GitHub"),
+            ("tab|shift+tab", "Next or previous group"),
+            ("escape", "Close the search"),
+        ],
+    ),
+    (
         "Project list",
         &[
             ("up|down", "Move the selection"),
             ("enter|mod+down", "Open the selected project"),
-            ("escape", "Clear the search, then leave it"),
         ],
     ),
     (
@@ -58,7 +70,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
 
 /// The menu bar: the platform's usual menus, and the app's few commands.
 pub fn menu(ctx: &Ctx) {
-    let search = ctx.clone();
+    let palette = ctx.palette;
     let refresh = ctx.clone();
     let help = ctx.help;
     set_application_menu(vec![
@@ -85,9 +97,9 @@ pub fn menu(ctx: &Ctx) {
                 MenuItem::role(MenuRole::Paste),
                 MenuItem::role(MenuRole::SelectAll),
                 MenuItem::separator(),
-                MenuItem::new("Search")
+                MenuItem::new("Search…")
                     .shortcut("mod+k")
-                    .on_select(move || focus_search(&search)),
+                    .on_select(move || palette.update(|p| *p = !*p)),
             ],
         ),
         MenuItem::submenu(
@@ -141,16 +153,42 @@ pub fn bind(ctx: &Ctx) {
     });
 }
 
-/// Goes to the dashboard if needed, then puts the keyboard in the search field.
-fn focus_search(ctx: &Ctx) {
-    let field = ctx.search_field;
-    if ctx.open.get_untracked().is_some() {
-        ctx.open.set(None);
-        // The field exists once the dashboard has drawn.
-        set_timeout(std::time::Duration::from_millis(50), move || field.focus());
-    } else {
-        field.focus();
+thread_local! {
+    static FIELD_ESCAPE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The Escape of a search field: clears it, then leaves it. The key can still
+/// reach the app's Escape once the field has let the keyboard go, so the
+/// field marks it as used.
+pub fn field_escape(query: Signal<String>, field: ElementRef) -> impl Fn(&str) + 'static {
+    move |key: &str| {
+        if key != "Escape" {
+            return;
+        }
+        used_escape();
+        if query.with_untracked(String::is_empty) {
+            field.blur();
+        } else {
+            query.set(String::new());
+            // macOS takes the keyboard from the field with this Escape: give it
+            // back, so the next Escape only leaves the field.
+            set_timeout(std::time::Duration::from_millis(10), move || field.focus());
+        }
     }
+}
+
+/// Marks this Escape as used, so it does not also leave the screen.
+pub fn used_escape() {
+    FIELD_ESCAPE.with(|t| t.set(Some(std::time::Instant::now())));
+}
+
+/// Whether a search field has just used this Escape.
+pub fn escape_was_for_a_field() -> bool {
+    FIELD_ESCAPE.with(|t| {
+        t.take()
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(300))
+    })
 }
 
 /// Opens the merge request of `branch` (the project's current one if None),

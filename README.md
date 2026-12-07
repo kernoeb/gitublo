@@ -22,8 +22,9 @@
 - **Worktrees**: each linked worktree with its own branch, changes and sync state. A worktree whose branch is already merged, by a merge commit or a squash, is marked so you can clean it up.
 - **Diffs down to the character**: the working tree diff and the diff of any commit, split or unified, with changes highlighted by line, word or character.
 - **Automatic refresh**: Gitublo watches your repositories and updates as soon as a file changes, even when its window is in the background.
+- **Search everything**: press ⌘K on any screen, or click **Search…** at the top, to find a project, a branch, a merge request, one of the last 200 commits of each project, or an action. Letters can be skipped and one typo is forgiven: `gtblo` and `gitbulo` both find `gitublo`. On the project list, the table behind the search shows only the projects that match, until you close it.
 - **Big files**: files and diffs over 5 MB open as plain numbered lines, read a few at a time: a 200 MB log opens in under a second.
-- **Favourites and categories**: projects are grouped by the server of their `origin` remote, such as `github.com` or your GitLab server. Projects with no remote go in "Local only". Right-click a project to star it, hide it or move it to a category of your own.
+- **Favourites and categories**: projects are grouped by the server of their `origin` remote, such as `github.com` or your GitLab server. Projects with no remote go in "Local only". Right-click a project to star it, hide it or move it to a category of your own. Sort the list by category to see each category under its own heading.
 - **Drag and drop**: drop a repository folder on the window to add it. A linked worktree adds its main repository. A folder that holds several repositories becomes a new folder to search. To take an added repository off the dashboard, right-click it and choose "Remove from Gitublo".
 
 ![A project: its worktrees, changed files, history and a character-level diff](docs/screenshots/project.png)
@@ -81,7 +82,7 @@ On Linux, use Ctrl where macOS uses ⌘. Press ⌘/ in the app to see this list.
 
 | Keys | What they do |
 |---|---|
-| ⌘K | Search projects. Esc clears the search, then leaves it. |
+| ⌘K | Search projects, branches, merge requests, commits and actions, from any screen. On the project list, what you type also filters the table. |
 | ⌘R | Scan again and read the merge requests |
 | ⌘1 to ⌘6 | Pick a view in the sidebar |
 | ↑ and ↓, then Enter or ⌘↓ | Select a project in the list and open it |
@@ -92,6 +93,17 @@ On Linux, use Ctrl where macOS uses ⌘. Press ⌘/ in the app to see this list.
 | ⇧⌘W | Next worktree |
 | ⇧⌘D | Split or unified diff |
 | ⌘L and ⇧⌘L | Lines, words or characters |
+
+In the search:
+
+| Keys | What they do |
+|---|---|
+| ↑ and ↓ | Move the selection |
+| Enter | Open the result: the project, the worktree, the merge request or the commit's diff |
+| ⌘Enter | Open the merge request, or the project, on GitLab or GitHub |
+| Tab and ⇧Tab | Go to the next or previous group |
+| `>` typed first | Show only the actions |
+| Esc, or a click outside | Close the search |
 
 ## Read-only, always
 

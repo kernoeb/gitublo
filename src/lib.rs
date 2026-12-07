@@ -8,7 +8,9 @@ mod forge;
 mod icons;
 mod keys;
 mod merge_requests;
+mod palette;
 mod project;
+mod search;
 mod style;
 mod widgets;
 
@@ -70,7 +72,9 @@ pub(crate) struct Ctx {
     pub tick: Signal<u64>,
     // The dashboard's filters live here so they survive opening a project.
     pub filter: Signal<dashboard::Filter>,
-    pub query: Signal<String>,
+    /// The projects the palette's query matches: the dashboard shows only
+    /// these while it is open. None: no query.
+    pub matches: Signal<Option<Rc<Vec<String>>>>,
     pub sort: Signal<usize>,
     /// Open merge requests by project id. Empty for hosts without a token.
     pub mrs: Signal<MergeRequests>,
@@ -82,7 +86,6 @@ pub(crate) struct Ctx {
     pub focus: Rc<RefCell<Option<Focus>>>,
     /// The project selected with the arrow keys in the dashboard, by id.
     pub selected: Signal<Option<String>>,
-    pub search_field: ElementRef,
     /// The list of shortcuts shows.
     pub help: Signal<bool>,
     /// The running loader, told of the projects the user adds or removes.
@@ -94,13 +97,21 @@ pub(crate) struct Ctx {
     pub dragging: Signal<bool>,
     /// A project to select and scroll to once the dashboard shows it.
     pub reveal: Signal<Option<String>>,
+    /// The command palette shows.
+    pub palette: Signal<bool>,
+    /// The recent commits of every project, which the palette searches.
+    pub commit_index: search::CommitIndex,
+    indexer: Sender<search::IndexJob>,
+    /// What the open project screen lets the palette change.
+    pub screen: Rc<RefCell<Option<project::Controls>>>,
 }
 
-/// A merge request to show when its project opens.
+/// What the project about to open shows first.
 #[derive(Clone)]
-pub(crate) struct Focus {
-    pub branch: String,
-    pub number: u64,
+pub(crate) enum Focus {
+    MergeRequest { branch: String, number: u64 },
+    Worktree(PathBuf),
+    Commit(String),
 }
 
 impl Ctx {
@@ -151,6 +162,27 @@ impl Ctx {
                 notice.set(None);
             }
         });
+    }
+
+    /// Opens the project `id` and shows `focus` in it. A project already open
+    /// shows it in place.
+    pub fn go(&self, id: &str, focus: Option<Focus>) {
+        let open_here = self.open.with_untracked(|o| o.as_deref() == Some(id));
+        let screen = *self.screen.borrow();
+        if let (true, Some(screen)) = (open_here, screen) {
+            if let Some(focus) = focus {
+                screen.show(focus);
+            }
+        } else {
+            self.focus.replace(focus);
+            self.open.set(Some(id.to_owned()));
+        }
+    }
+
+    fn index_commits(&self, p: &Project) {
+        let _ = self
+            .indexer
+            .send(search::IndexJob::Load(p.id.clone(), p.path.clone()));
     }
 
     pub fn selected_id(&self) -> Option<String> {
@@ -249,6 +281,7 @@ pub fn App() -> impl IntoElement {
         _ => None,
     };
     let (forge_tx, mut forge_rx) = forge::start();
+    let (indexer, commit_index) = search::start_index();
     let ctx = Ctx {
         progress: signal(Progress::default()),
         projects: signal(Vec::new()),
@@ -261,20 +294,23 @@ pub fn App() -> impl IntoElement {
         reloads: signal(HashMap::new()),
         tick: signal(0),
         filter: signal(dashboard::Filter::All),
-        query: signal(String::new()),
+        matches: signal(None),
         sort: signal(0),
         mrs: signal(MergeRequests::new()),
         forge: forge_tx,
         store: Rc::new(RefCell::new(None)),
         focus: Rc::new(RefCell::new(None)),
         selected: signal(None),
-        search_field: element_ref(),
         help: signal(false),
         loader: Rc::new(RefCell::new(None)),
         notice: signal(None),
         notices: Rc::new(Cell::new(0)),
         dragging: signal(false),
         reveal: signal(None),
+        palette: signal(false),
+        commit_index,
+        indexer,
+        screen: Rc::new(RefCell::new(None)),
     };
     keys::menu(&ctx);
     keys::bind(&ctx);
@@ -308,6 +344,7 @@ pub fn App() -> impl IntoElement {
     let content = move || {
         let ctx = ctx.clone();
         let help = keys::help_overlay(&ctx);
+        let palette = palette::overlay(&ctx);
         let (overlay, notice) = (drop_overlay(&ctx), notice(&ctx));
         let dragging = ctx.dragging;
         let on_drop = ctx.clone();
@@ -333,6 +370,7 @@ pub fn App() -> impl IntoElement {
             }))
             .child(overlay)
             .child(notice)
+            .child(palette)
             .child(help)
     };
     let mut bar = TitleBarOptions::default();
@@ -340,10 +378,16 @@ pub fn App() -> impl IntoElement {
     bar.height = Some(px(44.0));
     let mut attributes = WindowAttributes::default();
     attributes.title_bar = Some(bar);
+    // On macOS the app stays in the Dock when its window closes, so a Dock
+    // click must open the window again. The scan and watcher keep running.
+    let shown = signal(true);
+    nsh_core::element::desktop::on_reopen(move || shown.set(true));
     app_window()
         .id("main")
         .restore_bounds(true)
         .attributes(attributes)
+        .open(shown)
+        .on_open_change(move |change| shown.set(change.open))
         .content(content)
 }
 
@@ -416,6 +460,8 @@ fn apply(ctx: &Ctx, events: Vec<Event>, started: Instant) {
                         loaded: true,
                         done: true,
                     });
+                    ctx.projects
+                        .with_untracked(|ps| ps.iter().for_each(|p| ctx.index_commits(p)));
                     refresh = true;
                     log::info!(
                         "{} projects on screen {} ms after start",
@@ -425,11 +471,16 @@ fn apply(ctx: &Ctx, events: Vec<Event>, started: Instant) {
                 }
                 Event::Changed(p) => {
                     let p = *p;
-                    let moved = ctx.projects.with_untracked(|ps| {
-                        ps.iter()
-                            .find(|old| old.id == p.id)
-                            .is_none_or(|old| forge::refs_moved(old, &p))
+                    let (moved, new_head) = ctx.projects.with_untracked(|ps| {
+                        let old = ps.iter().find(|old| old.id == p.id);
+                        (
+                            old.is_none_or(|old| forge::refs_moved(old, &p)),
+                            old.is_none_or(|old| old.last_commit != p.last_commit),
+                        )
                     });
+                    if new_head {
+                        ctx.index_commits(&p);
+                    }
                     if moved
                         && let Some(target) = forge::Target::of(&p)
                         && let Some(store) = ctx.store.borrow().clone()
@@ -448,10 +499,12 @@ fn apply(ctx: &Ctx, events: Vec<Event>, started: Instant) {
                 Event::Added(p) => {
                     let p = *p;
                     if ctx.project(&p.id).is_none() {
+                        ctx.index_commits(&p);
                         ctx.projects.update(|ps| ps.push(p));
                     }
                 }
                 Event::Removed(id) => {
+                    let _ = ctx.indexer.send(search::IndexJob::Drop(id.clone()));
                     ctx.last_change.set(Some(now()));
                     ctx.projects.update(|ps| ps.retain(|p| p.id != id));
                 }

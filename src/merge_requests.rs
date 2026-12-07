@@ -11,7 +11,7 @@ use nsh_core::prelude::*;
 use crate::style::{
     ACCENT, AMBER, DIM, FG, FG2, GREEN, MUTED, RED, ago_long, c, ca, hairline, white_a,
 };
-use crate::widgets::{dot, label, mono, outline_button, section};
+use crate::widgets::{dot, key_button, label, mono, section};
 
 /// Green passed, red failed, blue running, grey for the rest and for none.
 pub fn pipeline_color(p: Option<PipelineStatus>) -> u32 {
@@ -107,30 +107,38 @@ pub fn open_in_browser(url: String) {
     });
 }
 
+/// The merge request the panel shows: the one picked in its list, else the
+/// worktree's own. Never another branch's unasked.
+pub fn shown_mr<'a>(
+    list: &'a [MergeRequest],
+    chosen: Option<u64>,
+    branch: Option<&str>,
+) -> Option<&'a MergeRequest> {
+    chosen
+        .and_then(|n| list.iter().find(|m| m.number == n))
+        .or_else(|| branch.and_then(|b| of_branch(list, b)))
+}
+
 /// The merge request on show, and the list of every open one at its side.
-/// `chosen` names one by number; else the worktree's own is shown, or the newest.
 pub fn panel(
     list: &Rc<Vec<MergeRequest>>,
     chosen: Signal<Option<u64>>,
     branch: Option<&str>,
+    kind: RemoteKind,
 ) -> View {
     let branch = branch.map(str::to_owned);
     let shown = {
         let (list, branch) = (list.clone(), branch.clone());
-        computed(move || {
-            let by_number = chosen
-                .get()
-                .and_then(|n| list.iter().find(|m| m.number == n));
-            let own = branch.as_deref().and_then(|b| of_branch(&list, b));
-            by_number.or(own).or(list.first()).map(|m| m.number)
-        })
+        computed(move || shown_mr(&list, chosen.get(), branch.as_deref()).map(|m| m.number))
     };
     let detail = {
-        let list = list.clone();
-        dynamic(move || {
-            let number = shown.get()?;
-            let m = list.iter().find(|m| m.number == number)?;
-            Some(detail(m))
+        let (list, branch) = (list.clone(), branch.clone());
+        dynamic(move || match shown.get() {
+            Some(number) => list
+                .iter()
+                .find(|m| m.number == number)
+                .map_or_else(view, detail),
+            None => none_for(branch.as_deref(), kind),
         })
     };
     view()
@@ -213,8 +221,9 @@ fn detail(m: &MergeRequest) -> View {
                 .child(dot(8.0, c(pipeline_color(pipeline))))
                 .child(label(pipeline_text(pipeline), 12.0, FG2))
                 .child(view().flex_1())
-                .child(outline_button(
+                .child(key_button(
                     format!("Open in {}", site(m.forge)),
+                    "mod+o",
                     move || {
                         open_in_browser(url.clone());
                     },
@@ -222,6 +231,24 @@ fn detail(m: &MergeRequest) -> View {
         )
         .child(view().h(px(1.0)).bg(hairline()).my(px(6.0)))
         .child(description)
+}
+
+/// The calm left side when the worktree's branch has no merge request.
+fn none_for(branch: Option<&str>, kind: RemoteKind) -> View {
+    let what = if kind == RemoteKind::GitHub {
+        "pull request"
+    } else {
+        "merge request"
+    };
+    let title = match branch {
+        Some(b) => format!("No {what} for {b}"),
+        None => format!("No {what} for this worktree"),
+    };
+    view()
+        .gap(px(6.0))
+        .pt(px(8.0))
+        .child(label(title, 15.0, FG).font_weight(FontWeight::SEMIBOLD))
+        .child(label("Pick one on the right to read it.", 13.0, MUTED))
 }
 
 fn badge(s: &'static str, color: u32) -> View {
@@ -330,5 +357,34 @@ mod tests {
         assert_eq!(absolute("#heading", o), None);
         assert_eq!(absolute("javascript:alert(1)", o), None);
         assert_eq!(absolute("//evil.test", o), None);
+    }
+
+    fn mr(number: u64, branch: &str) -> MergeRequest {
+        MergeRequest {
+            forge: RemoteKind::GitLab,
+            number,
+            title: String::new(),
+            description: String::new(),
+            url: String::new(),
+            source_branch: branch.to_owned(),
+            target_branch: "main".to_owned(),
+            from_fork: false,
+            draft: false,
+            author: String::new(),
+            merge_status: MergeStatus::Unknown,
+            pipeline: None,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn shows_no_other_branch_s_merge_request_unasked() {
+        let list = [mr(512, "feat/a"), mr(498, "fix/b")];
+        let number = |chosen, branch| shown_mr(&list, chosen, branch).map(|m| m.number);
+        assert_eq!(number(None, Some("main")), None);
+        assert_eq!(number(None, None), None);
+        assert_eq!(number(None, Some("fix/b")), Some(498));
+        assert_eq!(number(Some(512), Some("fix/b")), Some(512));
+        assert_eq!(number(Some(1), Some("main")), None);
     }
 }

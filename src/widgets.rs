@@ -160,3 +160,42 @@ pub fn avatars(names: &[String]) -> View {
                 .child(label(initial.to_uppercase(), 9.0, 0xff_ff_ff).font_weight(FontWeight::BOLD))
         }))
 }
+
+/// A shortcut as a small key cap: "⌘O" on macOS, "Ctrl+O" elsewhere.
+pub fn key_cap(keys: &str) -> Text {
+    text(key_label(keys))
+        .flex_none()
+        .text_size(px(11.0))
+        .text_color(c(DIM))
+        .px(px(5.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(white_a(0.10))
+}
+
+/// An `outline_button` with its shortcut at the right. A long title is cut,
+/// never the key.
+pub fn key_button(s: impl Into<SharedString>, keys: &str, on_press: impl Fn() + 'static) -> View {
+    view()
+        .flex_row()
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
+        .h(px(26.0))
+        .px(px(10.0))
+        .gap(px(8.0))
+        .items_center()
+        .border_1()
+        .border_color(white_a(0.12))
+        .rounded(px(6.0))
+        .cursor(Cursor::Pointer)
+        .window_drag(false)
+        .hover(|s| s.bg(white_a(0.05)))
+        .on_press(on_press)
+        .child(
+            label(s, 12.0, FG)
+                .truncate()
+                .flex_shrink(1.0)
+                .min_w(px(0.0)),
+        )
+        .child(key_cap(keys))
+}
