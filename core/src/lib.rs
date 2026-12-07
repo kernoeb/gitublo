@@ -15,6 +15,7 @@ mod gitx;
 mod http;
 pub mod model;
 mod project;
+mod recent;
 mod remote;
 mod status;
 mod token;
@@ -37,6 +38,7 @@ pub use model::*;
 pub use project::{
     ACTIVITY_DAYS, load_project, load_project_with, local_day, local_hour_minute, scan,
 };
+pub use recent::last_change;
 pub use remote::{Hosts, parse_remote, parse_remote_with};
 pub use status::changed_files;
 pub use token::{KEYCHAIN_SERVICE, Secrets, System, Token, TokenSource, Tokens};

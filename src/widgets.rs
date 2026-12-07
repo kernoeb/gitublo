@@ -7,6 +7,8 @@ use std::path::PathBuf;
 
 use gitublo_core::PipelineStatus;
 use nsh_core::element::input;
+use nsh_icon::Icon;
+use nsh_icon_lucide::Lucide;
 
 use crate::style::{
     ACCENT, BG, DIM, FAINT, FG, GREEN, MERGED, MONO, RED, c, ca, monogram, person_color,
@@ -100,28 +102,35 @@ pub enum Badge {
 }
 
 impl Badge {
-    /// The glyph, its colour, and the words a screen reader and a tooltip use.
-    pub fn parts(self) -> (&'static str, u32, &'static str) {
+    /// The mark (none: a dot), its colour, and the words a screen reader and
+    /// a tooltip use.
+    pub fn parts(self) -> (Option<Icon>, u32, &'static str) {
         match self {
-            Badge::Merged => ("⤵", MERGED, "Merged"),
-            Badge::Pipeline(Some(PipelineStatus::Passed)) => ("✓", GREEN, "Pipeline passed"),
-            Badge::Pipeline(Some(PipelineStatus::Failed)) => ("✕", RED, "Pipeline failed"),
-            Badge::Pipeline(Some(PipelineStatus::Running)) => ("•", ACCENT, "Pipeline running"),
-            Badge::Pipeline(Some(PipelineStatus::Pending)) => ("•", DIM, "Pipeline waiting"),
-            Badge::Pipeline(Some(PipelineStatus::Manual)) => {
-                ("•", DIM, "Pipeline waits for a manual job")
+            Badge::Merged => (Some(Lucide::GitMerge), MERGED, "Merged"),
+            Badge::Pipeline(Some(PipelineStatus::Passed)) => {
+                (Some(Lucide::Check), GREEN, "Pipeline passed")
             }
-            Badge::Pipeline(Some(PipelineStatus::Canceled)) => ("✕", DIM, "Pipeline canceled"),
-            Badge::Pipeline(Some(PipelineStatus::Skipped)) => ("•", DIM, "Pipeline skipped"),
-            Badge::Pipeline(None) => ("•", DIM, "No pipeline"),
+            Badge::Pipeline(Some(PipelineStatus::Failed)) => {
+                (Some(Lucide::X), RED, "Pipeline failed")
+            }
+            Badge::Pipeline(Some(PipelineStatus::Running)) => (None, ACCENT, "Pipeline running"),
+            Badge::Pipeline(Some(PipelineStatus::Pending)) => (None, DIM, "Pipeline waiting"),
+            Badge::Pipeline(Some(PipelineStatus::Manual)) => {
+                (None, DIM, "Pipeline waits for a manual job")
+            }
+            Badge::Pipeline(Some(PipelineStatus::Canceled)) => {
+                (Some(Lucide::X), DIM, "Pipeline canceled")
+            }
+            Badge::Pipeline(Some(PipelineStatus::Skipped)) => (None, DIM, "Pipeline skipped"),
+            Badge::Pipeline(None) => (None, DIM, "No pipeline"),
         }
     }
 }
 
-/// A small round badge: ✓ green passed, ✕ red failed, • blue running, grey
-/// for the rest, ⤵ purple for a merged branch.
+/// A small round badge: a green check passed, a red cross failed, a blue dot
+/// running, grey for the rest, a purple merge mark for a merged branch.
 pub fn badge(b: Badge) -> View {
-    let (glyph, color, words) = b.parts();
+    let (mark, color, words) = b.parts();
     view()
         .flex_none()
         .size(px(14.0))
@@ -131,7 +140,10 @@ pub fn badge(b: Badge) -> View {
         .justify_center()
         .label(words)
         .tooltip(tip(words))
-        .child(label(glyph, 9.0, color).font_weight(FontWeight::BOLD))
+        .child(match mark {
+            Some(m) => crate::icons::badge_mark(m, 9.0, c(color)).into_element(),
+            None => dot(3.0, c(color)).into_element(),
+        })
 }
 
 /// Profile pictures found so far, by "host\nemail". None: the person has none.

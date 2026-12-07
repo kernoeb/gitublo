@@ -29,7 +29,8 @@ Gitublo has one window. The project list is always on the left, and the project 
 - **Automatic refresh**: Gitublo watches your repositories and updates as soon as a file changes, even when its window is in the background.
 - **Find anything**: press ⌘K, or click **Find a project**, to find a project, a branch, a merge request, one of the last 200 commits of each project, or an action. Letters can be skipped and one typo is forgiven: `gtblo` and `gitbulo` both find `gitublo`.
 - **Big files**: files and diffs over 5 MB open as plain numbered lines, read a few at a time: a 200 MB log opens in under a second.
-- **Drag and drop**: drop a repository folder on the window to add it. A linked worktree adds its main repository. A folder that holds several repositories becomes a new folder to search. To take an added repository off the list, right-click it and choose "Remove from Gitublo".
+- **Add folders and repositories**: on the first launch, Gitublo suggests the usual code folders in your home folder, such as `~/code` or `~/WebstormProjects`, with how many repositories each holds. Add a whole folder, or only its repositories changed in the last 30 days. You can also drop folders or repositories on the window, or pick them in Finder. A linked worktree adds its main repository. A folder that holds several repositories becomes a new folder to search.
+- **Folders and repositories**: in the settings menu, see what Gitublo watches, choose how deep it looks in each folder, add more or remove some. A removed folder leaves the list at once. To take one repository off the list, you can also right-click it and choose "Remove from Gitublo".
 
 Gitublo opens on the last project you looked at.
 
@@ -102,6 +103,15 @@ On Linux, use Ctrl where macOS uses ⌘. Press ⌘/ in the app to see this list.
 | ⇧⌘D | Unified or side by side diff |
 | Esc | Close the menu or the merge request |
 
+In the sheets that add folders and repositories:
+
+| Keys | What they do |
+|---|---|
+| ⌘O | Pick folders or repositories in Finder |
+| ⌘Enter | Add what is selected |
+| ⌘N | Add folders or repositories, from the list of watched ones |
+| Esc | Cancel, or close the list of watched ones |
+
 In the search:
 
 | Keys | What they do |
@@ -144,11 +154,11 @@ On the first launch, Gitublo asks which folders to search. To change them later,
 
 ## Configuration
 
-Gitublo keeps its settings in `~/.config/gitublo/config.json` (or `$XDG_CONFIG_HOME/gitublo/config.json`). The app writes it when you choose folders or change a favourite, a category or a hidden project. You can also edit it by hand:
+Gitublo keeps its settings in `~/.config/gitublo/config.json` (or `$XDG_CONFIG_HOME/gitublo/config.json`). The app writes it when you add or remove folders, or change a favourite, a category or a hidden project. You can also edit it by hand:
 
 ```json
 {
-  "roots": ["~/code", "~/work"],
+  "roots": [{ "path": "~/code" }, { "path": "~/work", "depth": 1 }],
   "projects": ["~/elsewhere/notes"],
   "depth": 3,
   "gitlab_hosts": ["git.example.com"],
@@ -163,9 +173,9 @@ Gitublo keeps its settings in `~/.config/gitublo/config.json` (or `$XDG_CONFIG_H
 
 | Key | What it does |
 |---|---|
-| `roots` | Folders to search for repositories. `~` means your home folder. |
-| `projects` | Repositories added one by one, by dropping them on the window. |
-| `depth` | How many folders down the search goes. Default: 3. |
+| `roots` | Folders to search for repositories. `~` means your home folder. Each folder can have its own `depth`. A plain path, such as `"~/code"`, also works: older versions wrote that form. |
+| `projects` | Repositories added one by one: dropped on the window, or added as recent. |
+| `depth` | How many folders down the search goes, for folders without their own. Default: 3. 1 looks only in the folder's direct subfolders. |
 | `gitlab_hosts` | Self-hosted GitLab servers, by host name. A host with "gitlab" in its name is found without this. |
 | `github_hosts` | GitHub Enterprise servers, by host name. A host with "github" in its name is found without this. |
 | `favourites` | Starred projects, by path. |
@@ -178,7 +188,7 @@ The app also keeps your choices here: the list mode, folded groups and the diff 
 
 The host lists say which API Gitublo calls for a server, GitLab or GitHub. **Open the config file** in the settings menu opens this file.
 
-The environment variable `GITUBLO_ROOTS` replaces `roots` for one run. It takes a list of folders separated by `:`.
+The environment variable `GITUBLO_ROOTS` replaces `roots` for one run. It takes a list of folders separated by `:`. Folders you add or remove during that run are not saved.
 
 Gitublo also keeps the last list of projects and their merge requests in a cache, so the list shows at once on the next launch: `~/Library/Caches/gitublo/projects.json` on macOS, `~/.cache/gitublo/projects.json` on Linux. The same folder keeps the last project you looked at (`last-project`), the projects' visibility (`visibility.json`) and the profile pictures (`avatars`).
 
@@ -191,6 +201,13 @@ nsh test
 
 `nsh test` runs `App.test.tsx` against the app, headless. Set `GITUBLO_ROOTS` to a folder of test repositories to run the full test.
 
+The tests of the add sheet and of the config forms need a home folder of their own, so they never change your settings. Make one, then run the tests with it:
+
+```sh
+tools/test-home.sh /tmp/gitublo-home
+HOME=/tmp/gitublo-home nsh test
+```
+
 To try the merge request views without a server, set `GITUBLO_FORGE_FIXTURE` to a folder of JSON answers. Gitublo then reads `<folder>/<host>/<endpoint>.json` in place of calling the APIs, for example `gitlab.example.com/projects/acme/shop/merge_requests.json`.
 
 ## Licence
@@ -201,5 +218,7 @@ Gitublo is licensed under either of:
 - [MIT licence](LICENSE-MIT)
 
 at your option.
+
+The icons come from [Lucide](https://lucide.dev), drawn by [nsh-icon](https://github.com/huacnlee/nsh-icon). Lucide is under the [ISC licence](https://github.com/lucide-icons/lucide/blob/main/LICENSE), copyright (c) Lucide Icons and Contributors. Some Lucide icons come from [Feather](https://feathericons.com), under the MIT licence, copyright (c) 2013-present Cole Bemis. The GitLab and GitHub marks are drawn after Feather's.
 
 Source code: [github.com/kernoeb/gitublo](https://github.com/kernoeb/gitublo).

@@ -10,6 +10,8 @@ members = [".", "core"]
 
 [dependencies]
 nsh-core = "0.8.1"
+nsh-icon = "0.2.4"
+nsh-icon-lucide = "0.2.4"
 # DiffView needs the editor, and highlighting colours its code.
 nsh-base = { version = "0.8.1", default-features = false, features = ["editor", "highlight"] }
 env_logger = "0.11"

@@ -1,16 +1,20 @@
 // `nsh test` builds the crate and runs this file headless; `open(".")` starts the root.
 // Set GITUBLO_ROOTS to a folder of test repositories to keep the run short and the
 // same everywhere: with no folders set, the app shows its first-run screen.
+// The add sheet tests act only in the home folder `tools/test-home.sh` makes.
 import { expect, open, test } from "nsh/test";
 
-const firstRun = (texts: string[]) => texts.includes("Choose folders…");
+// On a first run the add sheet is open, and the list of projects is not there.
+const firstRun = (texts: string[]) =>
+  texts.includes("Drop folders or repositories here") &&
+  !texts.some((t) => t.startsWith("Up to date · "));
 const loaded = (texts: string[]) => texts.some((t) => t.startsWith("Up to date · "));
 const none = (texts: string[]) => texts.includes("Up to date · 0 projects");
 
 test("lists the projects and opens one", async () => {
   const app = await open(".", { width: 1440, height: 900, platform: "macos" });
   if (firstRun(app.texts())) {
-    expect(app.texts()).toContain("Choose the folders that hold your Git repositories.");
+    expect(app.texts()).toContain("Add folders and repositories");
     return;
   }
   expect(app.texts()).toContain("Changed");
@@ -90,4 +94,59 @@ test("the diff options menu opens and closes", async () => {
   expect(app.texts()).toContain("Show the whole file");
   await app.keyboard.press("escape");
   expect(app.shows("id:diff-menu")).toBe(false);
+});
+
+type App = Awaited<ReturnType<typeof open>>;
+
+/** Opens the sheet of watched folders through the palette. */
+async function openWatched(app: App) {
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:palette-input");
+  await app.type("id:palette-input", ">folders");
+  await app.waitFor("Folders and repositories…");
+  await app.keyboard.press("enter");
+  await app.waitFor("id:watched-sheet");
+}
+
+// The test home holds ~/code in the old form and ~/RustroverProjects at depth 1.
+test("the watched folders read both config forms", async () => {
+  const app = await open(".", { width: 1440, height: 900, platform: "macos" });
+  if (firstRun(app.texts())) return;
+  await app.waitUntil(() => loaded(app.texts()), { timeout: 30000 });
+  if (!app.texts().includes("gitublo-config-fixture")) return;
+  await openWatched(app);
+  expect(app.texts()).toContain("~/code");
+  expect(app.texts()).toContain("Up to 3 levels deep");
+  expect(app.texts()).toContain("~/RustroverProjects");
+  expect(app.texts()).toContain("Only direct subfolders");
+  await app.keyboard.press("escape");
+  expect(app.shows("id:watched-sheet")).toBe(false);
+});
+
+test("the add sheet adds a suggested folder", async () => {
+  const app = await open(".", { width: 1440, height: 900, platform: "macos" });
+  if (!firstRun(app.texts())) {
+    await app.waitUntil(() => loaded(app.texts()), { timeout: 30000 });
+    await openWatched(app);
+    await app.press("id:watched-add");
+  }
+  await app.waitFor("id:add-sheet");
+  expect(app.texts()).toContain("Suggested folders");
+  // The recent list names the fixture: only then is this the test home.
+  await app.press("id:add-recent");
+  await app.waitFor("Projects you worked on this month");
+  await app.waitUntil(() => !app.texts().includes("Looking for recent changes…"), {
+    timeout: 30000,
+  });
+  if (!app.texts().includes("gitublo-add-fixture")) return;
+  await app.press("id:recent-back");
+  await app.waitFor("id:suggestion-WebstormProjects");
+  await app.waitUntil(() => app.texts().includes("1 repository"), { timeout: 10000 });
+  await app.press("id:suggestion-WebstormProjects");
+  await app.waitFor("Add 1 folder");
+  await app.press("id:add-confirm");
+  await app.waitFor("id:watched-sheet");
+  expect(app.texts()).toContain("~/WebstormProjects");
+  await app.press("id:watched-done");
+  await app.waitFor("gitublo-add-fixture", { timeout: 15000 });
 });

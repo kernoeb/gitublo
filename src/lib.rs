@@ -1,9 +1,11 @@
 //! Gitublo's UI: the project list on the left, the open project on the right.
 
+mod add_sheet;
 mod adding;
 pub mod data;
 mod diff_menu;
 mod first_run;
+mod folders;
 mod forge;
 mod icons;
 mod issue;
@@ -15,6 +17,7 @@ mod project;
 mod search;
 mod sidebar;
 mod style;
+mod watched;
 mod widgets;
 
 use std::cell::{Cell, RefCell};
@@ -30,7 +33,7 @@ use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 
-use crate::data::{CacheStore, Event, Loader, MergeRequests, Prefs};
+use crate::data::{CacheStore, Event, Loader, MergeRequests, Prefs, Root};
 use crate::style::{ACCENT, BG, DIM, FG, FG2, FIELD, c, ca, now, white_a};
 use crate::widgets::{Pictures, label, picture_key};
 
@@ -59,9 +62,15 @@ pub(crate) struct Ctx {
     pub progress: Signal<Progress>,
     pub prefs: Signal<Prefs>,
     /// The folders searched. Empty on a first run, until the user chooses some.
-    pub roots: Signal<Vec<PathBuf>>,
+    pub roots: Signal<Vec<Root>>,
+    /// Moves to scan everything again. Adding or removing a folder does not.
+    rescans: Signal<u64>,
     /// Counts the scans started: a scan's events stop landing once a newer one starts.
     scans: Rc<Cell<u64>>,
+    /// Folder and repository additions, run by a task of the root.
+    jobs: tokio::sync::mpsc::UnboundedSender<folders::Job>,
+    /// The sheets over the window: adding folders, and the watched ones.
+    pub sheets: add_sheet::Sheets,
     /// The project to open once it has loaded, for screenshots and tests.
     start_on: Rc<RefCell<Option<String>>>,
     /// The open project's id.
@@ -289,14 +298,25 @@ impl Ctx {
             .send(search::IndexJob::Load(p.id.clone(), p.path.clone()));
     }
 
-    /// Searches `roots` from now on, and keeps them in the config file.
-    pub fn set_roots(&self, roots: Vec<PathBuf>) {
-        let mut roots = roots;
-        roots.sort();
-        roots.dedup();
-        self.edit_prefs(|p| p.roots.clone_from(&roots));
-        // The effect in `App` starts the scan.
+    /// Keeps `roots` as the folders to search, and in the config file unless
+    /// `GITUBLO_ROOTS` set them for this run. Starts no scan.
+    pub fn save_roots(&self, roots: Vec<Root>) {
+        if !data::roots_from_env() {
+            self.edit_prefs(|p| p.roots = data::roots_for_config(&roots));
+        }
+        if let Some(store) = self.store.borrow().as_ref() {
+            store.set_roots(roots.iter().map(|r| r.path.clone()).collect());
+        }
         self.roots.set(roots);
+    }
+
+    /// Scans every folder again: the effect in `App` starts it.
+    pub fn rescan(&self) {
+        self.rescans.update(|n| *n += 1);
+    }
+
+    fn drop_from_index(&self, id: &str) {
+        let _ = self.indexer.send(search::IndexJob::Drop(id.to_owned()));
     }
 
     /// Shows the cached list of the current roots, then scans them again.
@@ -306,12 +326,13 @@ impl Ctx {
         let generation = self.scans.get() + 1;
         self.scans.set(generation);
         let roots = self.roots.get_untracked();
+        let paths: Vec<PathBuf> = roots.iter().map(|r| r.path.clone()).collect();
         let extra = self.prefs.with_untracked(Prefs::added_projects);
         if roots.is_empty() && extra.is_empty() {
             return;
         }
         // Small and read before the first frame, so the list and the cards show at once.
-        let cached = data::load_cache(&roots);
+        let cached = data::load_cache(&paths);
         if let Some((list, _)) = &cached {
             log::info!(
                 "{} cached projects read {} ms after start",
@@ -321,7 +342,7 @@ impl Ctx {
         }
         let loaded = cached.is_some();
         let (list, mrs) = cached.unwrap_or_default();
-        let store = Arc::new(CacheStore::new(roots.clone(), mrs.clone()));
+        let store = Arc::new(CacheStore::new(paths, mrs.clone()));
         *self.store.borrow_mut() = Some(store.clone());
         batch(|| {
             self.progress.set(Progress {
@@ -400,12 +421,16 @@ pub fn App() -> impl IntoElement {
         .map(|(id, (v, _))| (id, v))
         .collect();
     let (indexer, commit_index) = search::start_index();
+    let (jobs, jobs_rx) = tokio::sync::mpsc::unbounded_channel();
     let ctx = Ctx {
         progress: signal(Progress::default()),
         projects: signal(Vec::new()),
         prefs: signal(prefs),
         roots: signal(roots),
+        rescans: signal(0),
         scans: Rc::new(Cell::new(0)),
+        jobs,
+        sheets: add_sheet::Sheets::new(),
         start_on: Rc::new(RefCell::new(start_on)),
         open: signal(None),
         last_change: signal(None),
@@ -434,6 +459,8 @@ pub fn App() -> impl IntoElement {
     };
     keys::menu(&ctx);
     keys::bind(&ctx);
+    folders::run_jobs(&ctx, jobs_rx);
+    add_sheet::find_suggestions(&ctx);
     {
         let (mrs, off) = (ctx.mrs, ctx.forge_off);
         let ctx = ctx.clone();
@@ -485,7 +512,7 @@ pub fn App() -> impl IntoElement {
     {
         let ctx = ctx.clone();
         effect(move || {
-            ctx.roots.with(|_| ());
+            ctx.rescans.with(|_| ());
             untracked(|| ctx.start_scan());
         });
     }
@@ -497,6 +524,7 @@ pub fn App() -> impl IntoElement {
         let help = keys::help_overlay(&ctx);
         let palette = palette::overlay(&ctx);
         let (overlay, notice) = (drop_overlay(&ctx), notice(&ctx));
+        let sheets = add_sheet::overlay(&ctx);
         let dragging = ctx.dragging;
         let on_drop = ctx.clone();
         view()
@@ -507,12 +535,16 @@ pub fn App() -> impl IntoElement {
             .on_file_drag_leave(move || dragging.set(false))
             .on_file_drop(move |e: &FileDropEvent| {
                 dragging.set(false);
-                adding::dropped(&on_drop, &e.uris);
+                if on_drop.sheets.adding() {
+                    add_sheet::dropped(&on_drop, &e.uris);
+                } else {
+                    adding::dropped(&on_drop, &e.uris);
+                }
             })
             .child(dynamic(move || {
                 // A memo: other prefs change often and must not draw the screens again.
                 if first_time.get() {
-                    return first_run::first_run(&ctx);
+                    return first_run::first_run();
                 }
                 view()
                     .flex_1()
@@ -527,9 +559,10 @@ pub fn App() -> impl IntoElement {
                     }))
             }))
             .child(overlay)
-            .child(notice)
+            .child(sheets)
             .child(palette)
             .child(help)
+            .child(notice)
     };
     let mut bar = TitleBarOptions::default();
     bar.style = TitleBarStyle::Hidden;
@@ -631,8 +664,10 @@ fn nothing_open(ctx: &Ctx) -> View {
 /// what a drop does.
 fn drop_overlay(ctx: &Ctx) -> AnyElement {
     let dragging = ctx.dragging;
+    // The add sheet has its own place to drop.
+    let sheets = ctx.sheets;
     dynamic(move || {
-        dragging.get().then(|| {
+        (dragging.get() && !sheets.adding()).then(|| {
             view()
                 .absolute()
                 .top(px(52.0))

@@ -341,7 +341,7 @@ fn run(ctx: &Ctx, action: &Action) {
     let screen = *ctx.screen.borrow();
     match action {
         Action::Refresh => ctx.refresh_all(),
-        Action::ChangeFolders => crate::first_run::choose_folders(ctx),
+        Action::ChangeFolders => ctx.sheets.open(crate::add_sheet::Sheet::Watched),
         Action::ShowAll(all) => crate::sidebar::set_show_all(ctx, *all),
         Action::Shortcuts => ctx.help.set(true),
         Action::SplitOrUnified => {

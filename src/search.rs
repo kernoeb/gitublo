@@ -316,7 +316,7 @@ pub fn entries(
 fn actions(project_open: bool) -> Vec<Entry> {
     let mut list: Vec<(&str, Option<&'static str>, Action)> = vec![
         ("Refresh now", Some("mod+r"), Action::Refresh),
-        ("Change folders…", None, Action::ChangeFolders),
+        ("Folders and repositories…", None, Action::ChangeFolders),
     ];
     list.push((
         "Show the projects with changes",

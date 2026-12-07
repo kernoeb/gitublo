@@ -27,16 +27,108 @@ pub fn home() -> PathBuf {
         .unwrap_or_default()
 }
 
+/// A folder to search, and how many folders down. In the config file it is
+/// `{ "path": "~/code", "depth": 2 }`, or only the path, as older versions wrote it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RootForm")]
+pub struct Root {
+    pub path: PathBuf,
+    /// None: the config's `depth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RootForm {
+    Path(PathBuf),
+    Full {
+        path: PathBuf,
+        #[serde(default)]
+        depth: Option<usize>,
+    },
+}
+
+impl From<RootForm> for Root {
+    fn from(form: RootForm) -> Root {
+        match form {
+            RootForm::Path(path) => Root { path, depth: None },
+            RootForm::Full { path, depth } => Root { path, depth },
+        }
+    }
+}
+
+impl Root {
+    #[must_use]
+    pub fn new(path: PathBuf) -> Root {
+        Root { path, depth: None }
+    }
+
+    #[must_use]
+    pub fn depth_or(&self, default: usize) -> usize {
+        self.depth.unwrap_or(default)
+    }
+
+    /// Whether a search of this folder, `depth` folders down, finds `path`.
+    /// Both are canonical paths.
+    #[must_use]
+    pub fn reaches(canonical_root: &Path, depth: usize, path: &Path) -> bool {
+        path.strip_prefix(canonical_root)
+            .is_ok_and(|rest| rest.components().count() <= depth)
+    }
+}
+
+/// Whether `GITUBLO_ROOTS` sets the folders for this run: then the config's
+/// `roots` are neither read nor written.
+#[must_use]
+pub fn roots_from_env() -> bool {
+    std::env::var_os("GITUBLO_ROOTS").is_some()
+}
+
 /// The folders to scan: `GITUBLO_ROOTS` (a `:` list) when set, else the config's.
 /// Empty until the user chooses some.
 #[must_use]
-pub fn roots(prefs: &Prefs) -> Vec<PathBuf> {
+pub fn roots(prefs: &Prefs) -> Vec<Root> {
     if let Some(list) = std::env::var_os("GITUBLO_ROOTS") {
         return std::env::split_paths(&list)
             .filter(|p| !p.as_os_str().is_empty())
+            .map(Root::new)
             .collect();
     }
-    prefs.roots.iter().map(|r| expand_home(r)).collect()
+    prefs
+        .roots
+        .iter()
+        .map(|r| Root {
+            path: expand_home(&r.path),
+            depth: r.depth,
+        })
+        .collect()
+}
+
+/// The roots as the config file keeps them: under `~` in the home folder.
+#[must_use]
+pub fn roots_for_config(roots: &[Root]) -> Vec<Root> {
+    roots
+        .iter()
+        .map(|r| Root {
+            path: with_tilde(&r.path),
+            depth: r.depth,
+        })
+        .collect()
+}
+
+/// Finds the repositories under each root, each with its own depth.
+#[must_use]
+pub fn discover(roots: &[Root], default_depth: usize) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = roots
+        .iter()
+        .flat_map(|r| {
+            gitublo_core::discover(std::slice::from_ref(&r.path), r.depth_or(default_depth))
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
 }
 
 /// "~/code" in a hand-written config means the home folder's "code".
@@ -108,7 +200,7 @@ impl Loader {
 /// Drop the receiver to stop it.
 #[must_use]
 pub fn start(
-    roots: Vec<PathBuf>,
+    roots: Vec<Root>,
     extra: Vec<PathBuf>,
     options: ScanOptions,
     store: Arc<CacheStore>,
@@ -128,31 +220,16 @@ pub fn start(
 type Mailbox = (std::sync::mpsc::Sender<Msg>, std::sync::mpsc::Receiver<Msg>);
 
 fn run_loader(
-    roots: &[PathBuf],
+    roots: &[Root],
     extra: &[PathBuf],
     options: &ScanOptions,
     store: &CacheStore,
     tx: &UnboundedSender<Event>,
     mailbox: Mailbox,
 ) {
-    let named: Vec<(PathBuf, String)> = roots
-        .iter()
-        .map(|r| {
-            let name = r
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            (std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()), name)
-        })
-        .collect();
-    let root_of = |p: &Path| {
-        named
-            .iter()
-            .filter(|(r, _)| p.starts_with(r))
-            .max_by_key(|(r, _)| r.as_os_str().len())
-            .map(|(_, n)| n.clone())
-    };
-    let mut paths = gitublo_core::discover(roots, options.depth);
+    let named = named_roots(roots);
+    let root_of = |p: &Path| root_name(&named, p);
+    let mut paths = discover(roots, options.depth);
     paths.extend(
         extra
             .iter()
@@ -201,6 +278,35 @@ fn run_loader(
     }
     release_free_memory();
     watch(options, store, tx, projects, &all, mailbox);
+}
+
+/// Each root, canonical, with its folder's name.
+#[must_use]
+pub fn named_roots(roots: &[Root]) -> Vec<(PathBuf, String)> {
+    roots
+        .iter()
+        .map(|r| {
+            let name = r
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (
+                std::fs::canonicalize(&r.path).unwrap_or_else(|_| r.path.clone()),
+                name,
+            )
+        })
+        .collect()
+}
+
+/// The name of the innermost root that holds `path`: the project's `root`.
+#[must_use]
+pub fn root_name(named: &[(PathBuf, String)], path: &Path) -> Option<String> {
+    named
+        .iter()
+        .filter(|(r, _)| path.starts_with(r))
+        .max_by_key(|(r, _)| r.as_os_str().len())
+        .map(|(_, n)| n.clone())
 }
 
 /// Reloads a project each time the watcher says it changed, and sends it.
@@ -402,7 +508,8 @@ fn parse_cache(
 /// Writes the cache. The loader thread gives the projects and the forge thread
 /// the merge requests, each at its own pace; the store keeps the other half.
 pub struct CacheStore {
-    roots: Vec<PathBuf>,
+    /// Changes when the user adds or removes a folder while the loader runs.
+    roots: Mutex<Vec<PathBuf>>,
     /// Projects already as JSON: smaller than a copy of the list.
     state: Mutex<(String, MergeRequests)>,
 }
@@ -411,9 +518,14 @@ impl CacheStore {
     #[must_use]
     pub fn new(roots: Vec<PathBuf>, merge_requests: MergeRequests) -> CacheStore {
         CacheStore {
-            roots,
+            roots: Mutex::new(roots),
             state: Mutex::new(("[]".to_owned(), merge_requests)),
         }
+    }
+
+    /// The roots the next write is for.
+    pub fn set_roots(&self, roots: Vec<PathBuf>) {
+        *self.roots.lock().unwrap_or_else(PoisonError::into_inner) = roots;
     }
 
     fn save_projects(&self, projects: &[Project]) {
@@ -443,7 +555,7 @@ impl CacheStore {
     ) -> serde_json::Result<String> {
         Ok(format!(
             r#"{{"version":{CACHE_VERSION},"roots":{},"projects":{projects},"merge_requests":{}}}"#,
-            serde_json::to_string(&self.roots)?,
+            serde_json::to_string(&*self.roots.lock().unwrap_or_else(PoisonError::into_inner))?,
             serde_json::to_string(merge_requests)?,
         ))
     }
@@ -742,7 +854,7 @@ impl DiffPrefs {
 #[serde(default)]
 pub struct Prefs {
     /// Folders to search for repositories. Empty until the user chooses some.
-    pub roots: Vec<PathBuf>,
+    pub roots: Vec<Root>,
     /// Repositories the user added one by one, wherever they are.
     pub projects: Vec<PathBuf>,
     /// How many folders down the search goes.
@@ -1058,7 +1170,7 @@ mod tests {
     fn config_without_roots_still_reads() {
         let old = br#"{"favourites":["/r/a"],"hidden":[]}"#;
         let prefs: Prefs = serde_json::from_slice(old).unwrap();
-        assert_eq!(prefs.roots, [] as [PathBuf; 0]);
+        assert_eq!(prefs.roots, [] as [Root; 0]);
         assert_eq!(prefs.depth, DEPTH);
         assert_eq!(prefs.favourites, ["/r/a"]);
         assert_eq!(prefs.projects, [] as [PathBuf; 0]);
@@ -1066,14 +1178,54 @@ mod tests {
         let prefs: Prefs = serde_json::from_slice(new).unwrap();
         assert_eq!(prefs.depth, 2);
         assert_eq!(prefs.gitlab_hosts, ["code.acme.test"]);
-        assert_eq!(expand_home(&prefs.roots[0]), home().join("code"));
-        assert_eq!(expand_home(&prefs.roots[1]), PathBuf::from("/srv/git"));
+        assert_eq!(expand_home(&prefs.roots[0].path), home().join("code"));
+        assert_eq!(expand_home(&prefs.roots[1].path), PathBuf::from("/srv/git"));
+        assert_eq!(prefs.roots[0].depth, None);
         let added = br#"{"roots":[],"projects":["~/notes","/srv/git/tool"]}"#;
         let prefs: Prefs = serde_json::from_slice(added).unwrap();
         assert_eq!(
             prefs.added_projects(),
             [home().join("notes"), PathBuf::from("/srv/git/tool")]
         );
+    }
+
+    #[test]
+    fn roots_read_in_both_forms_and_write_in_the_new_one() {
+        let mixed = br#"{"roots":["~/code",{"path":"/srv/git","depth":2},{"path":"~/work"}]}"#;
+        let prefs: Prefs = serde_json::from_slice(mixed).unwrap();
+        assert_eq!(
+            prefs.roots,
+            [
+                Root::new("~/code".into()),
+                Root {
+                    path: "/srv/git".into(),
+                    depth: Some(2)
+                },
+                Root::new("~/work".into()),
+            ]
+        );
+        let written = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(
+            written["roots"],
+            serde_json::json!([{"path":"~/code"},{"path":"/srv/git","depth":2},{"path":"~/work"}])
+        );
+        let again: Prefs = serde_json::from_value(written).unwrap();
+        assert_eq!(again.roots, prefs.roots);
+        let config_form = roots_for_config(&[Root {
+            path: home().join("code"),
+            depth: Some(1),
+        }]);
+        assert_eq!(config_form[0].path, PathBuf::from("~/code"));
+        assert_eq!(config_form[0].depth, Some(1));
+    }
+
+    #[test]
+    fn a_root_reaches_as_deep_as_its_depth() {
+        let root = Path::new("/r");
+        assert!(Root::reaches(root, 1, Path::new("/r/a")));
+        assert!(!Root::reaches(root, 1, Path::new("/r/a/b")));
+        assert!(Root::reaches(root, 2, Path::new("/r/a/b")));
+        assert!(!Root::reaches(root, 3, Path::new("/rx/a")));
     }
 
     #[test]

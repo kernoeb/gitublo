@@ -47,6 +47,15 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "Adding folders and repositories",
+        &[
+            ("mod+o", "Pick folders or repositories"),
+            ("mod+enter", "Add what is selected"),
+            ("mod+n", "Add more, from the list of watched ones"),
+            ("escape", "Cancel"),
+        ],
+    ),
+    (
         "Search",
         &[
             ("up|down", "Move the selection"),

@@ -354,12 +354,12 @@ fn footer(ctx: &Ctx) -> View {
 
 /// The settings: the folders to search, and the config file for the rest.
 fn settings_menu(ctx: &Ctx) {
-    let folders = ctx.clone();
+    let sheets = ctx.sheets;
     let help = ctx.help;
     // The items act themselves; the answer only says when the menu closed.
     drop(popup_menu(vec![
-        MenuItem::new("Change folders…")
-            .on_select(move || crate::first_run::choose_folders(&folders)),
+        MenuItem::new("Folders and repositories…")
+            .on_select(move || sheets.open(crate::add_sheet::Sheet::Watched)),
         MenuItem::new("Open the config file").on_select(|| {
             let path = crate::data::config_path();
             if !path.exists() {

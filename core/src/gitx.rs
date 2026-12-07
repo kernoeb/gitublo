@@ -145,6 +145,29 @@ pub(crate) fn commit_times_since(repo: &gix::Repository, since: i64) -> Vec<i64>
         .collect()
 }
 
+/// The newest author time among the commits HEAD and the local branches point to.
+pub(crate) fn newest_tip(repo: &gix::Repository) -> Option<i64> {
+    let mut tips = Vec::new();
+    if let Ok(id) = repo.head_id() {
+        tips.push(id.detach());
+    }
+    if let Ok(refs) = repo.references()
+        && let Ok(branches) = refs.local_branches()
+    {
+        tips.extend(
+            branches
+                .flatten()
+                .filter_map(|mut r| r.peel_to_id().ok().map(gix::Id::detach)),
+        );
+    }
+    tips.into_iter()
+        .filter_map(|id| {
+            let commit = repo.find_object(id).ok()?.try_into_commit().ok()?;
+            commit.author().ok()?.time().ok().map(|t| t.seconds)
+        })
+        .max()
+}
+
 /// The nearest tag reachable from HEAD, and how many commits came after it.
 pub(crate) fn latest_tag(repo: &gix::Repository) -> (Option<String>, u32) {
     let Ok(head) = repo.head_commit() else {

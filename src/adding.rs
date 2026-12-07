@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use nsh_core::prelude::*;
 
 use crate::Ctx;
-use crate::data::{self, ScanOptions};
+use crate::data::Root;
 
 /// What a dropped folder is to Gitublo.
 #[derive(Debug, PartialEq)]
@@ -69,29 +69,20 @@ pub fn dropped(ctx: &Ctx, uris: &[String]) {
     if paths.is_empty() {
         return;
     }
-    let options = ctx.prefs.with_untracked(ScanOptions::of);
+    let depth = ctx.prefs.with_untracked(|p| p.depth);
     let ctx = ctx.clone();
     spawn(async move {
-        let depth = options.depth;
         let Ok(found) =
             blocking(move || paths.iter().map(|p| classify(p, depth)).collect::<Vec<_>>()).await
         else {
             return;
         };
         let mut roots = Vec::new();
-        let mut fresh = Vec::new();
+        let mut repos = Vec::new();
         let mut nothing = Vec::new();
-        let mut show = None;
         for f in found {
             match f {
-                Found::Project(path) => {
-                    let id = path.to_string_lossy().into_owned();
-                    if ctx.project(&id).is_some() {
-                        show = Some(id);
-                    } else if !fresh.contains(&path) {
-                        fresh.push(path);
-                    }
-                }
+                Found::Project(path) => repos.push(path),
                 Found::Root(path) => roots.push(path),
                 Found::Nothing(name) => nothing.push(name),
             }
@@ -99,86 +90,10 @@ pub fn dropped(ctx: &Ctx, uris: &[String]) {
         if !nothing.is_empty() {
             ctx.tell(format!("No Git repository in {}", nothing.join(", ")));
         }
-        add_roots(&ctx, roots);
-        if let Some(id) = show {
-            ctx.open.set(Some(id.clone()));
-        }
-        if !fresh.is_empty() {
-            load_new(&ctx, fresh, options).await;
+        if !roots.is_empty() || !repos.is_empty() {
+            crate::folders::add(&ctx, roots, repos);
         }
     });
-}
-
-/// Searches `roots` too, from now on. A folder already searched is left out.
-fn add_roots(ctx: &Ctx, roots: Vec<PathBuf>) {
-    if roots.is_empty() {
-        return;
-    }
-    let mut all = ctx.roots.get_untracked();
-    let known: Vec<PathBuf> = all
-        .iter()
-        .map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()))
-        .collect();
-    let mut already = Vec::new();
-    for root in roots {
-        if known.contains(&root) || all.contains(&root) {
-            already.push(root);
-        } else {
-            all.push(root);
-        }
-    }
-    if let Some(root) = already.first() {
-        let name = root.file_name().unwrap_or(root.as_os_str());
-        ctx.tell(format!(
-            "Gitublo already searches {}",
-            name.to_string_lossy()
-        ));
-    }
-    if all.len() != known.len() {
-        ctx.set_roots(all);
-    }
-}
-
-/// Loads only these projects, off the UI thread, and shows them at once:
-/// the full scan does not run again.
-async fn load_new(ctx: &Ctx, paths: Vec<PathBuf>, options: ScanOptions) {
-    let Ok(loaded) = blocking(move || {
-        paths
-            .into_iter()
-            .map(|p| {
-                let result = data::load(&p, &options.hosts);
-                (p, result)
-            })
-            .collect::<Vec<_>>()
-    })
-    .await
-    else {
-        return;
-    };
-    let mut last = None;
-    for (path, result) in loaded {
-        match result {
-            Ok(p) => {
-                // A scan may have brought it meanwhile.
-                if ctx.project(&p.id).is_none() {
-                    ctx.edit_prefs(|prefs| prefs.add_project(&p.path));
-                    if let Some(loader) = ctx.loader.borrow().as_ref() {
-                        loader.add(p.clone());
-                    }
-                    last = Some(p.id.clone());
-                    ctx.projects.update(|ps| ps.push(p));
-                }
-            }
-            Err(e) => {
-                log::warn!("{}: {e}", path.display());
-                let name = path.file_name().unwrap_or(path.as_os_str());
-                ctx.tell(format!("Cannot read {}", name.to_string_lossy()));
-            }
-        }
-    }
-    if let Some(id) = last {
-        ctx.open.set(Some(id.clone()));
-    }
 }
 
 /// Whether the project at `path` is one the user added, and no search root
@@ -191,10 +106,8 @@ pub fn removable(ctx: &Ctx, path: &Path) -> bool {
     }
     !ctx.roots.with_untracked(|roots| {
         roots.iter().any(|r| {
-            let r = std::fs::canonicalize(r).unwrap_or_else(|_| r.clone());
-            // The search goes `depth` folders down, no further.
-            path.strip_prefix(&r)
-                .is_ok_and(|rest| rest.components().count() <= depth)
+            let canonical = crate::folders::canonical(&r.path);
+            Root::reaches(&canonical, r.depth_or(depth), path)
         })
     })
 }
