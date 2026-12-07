@@ -1429,12 +1429,15 @@ fn commit_detail(ctx: &Ctx, s: Screen, sha: &str) -> View {
             })
             .line_height(px(19.0)),
         )
+        // A long message scrolls on its own, so the file list keeps its place.
         .child((!body.is_empty()).then(|| {
-            text(body)
-                .text_size(px(12.0))
-                .line_height(px(18.6))
-                .text_color(c(FG2))
-                .selectable(true)
+            scroll().max_h(px(170.0)).child(
+                text(body)
+                    .text_size(px(12.0))
+                    .line_height(px(18.6))
+                    .text_color(c(FG2))
+                    .selectable(true),
+            )
         }))
         .child(
             view()
