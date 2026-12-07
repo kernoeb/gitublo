@@ -12,6 +12,7 @@ use nsh_core::prelude::*;
 
 use crate::search::{self, Action, Corpus, Group, Hit, Results, Target};
 use crate::style::{ACCENT, BG, DIM, FG, FIELD, MONO, MUTED, c, ca, hairline, white_a};
+use crate::widgets::SelectableRow;
 use crate::widgets::{dot, label, section, tile};
 use crate::{Ctx, Focus, icons, keys};
 
@@ -373,14 +374,10 @@ fn row_view(
         .gap(px(10.0))
         .rounded(px(7.0))
         .cursor(Cursor::Pointer)
-        .bg(move || {
-            if selected.get() == at {
-                ca(ACCENT, 0.18)
-            } else {
-                white_a(0.0)
-            }
-        })
-        .hover(|s| s.bg(white_a(0.05)))
+        .selected_bg(
+            move || (selected.get() == at).then(|| ca(ACCENT, 0.18)),
+            white_a(0.05),
+        )
         .test_id(&format!("palette-row-{at}"));
     let pressed = {
         let (ctx, row) = (ctx.clone(), row.clone());

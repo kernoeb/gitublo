@@ -733,6 +733,12 @@ mod tests {
         let mut entries = vec![
             entry(Group::Projects, "order-service", "~/code/order-service", 5),
             entry(Group::Projects, "gitublo", "~/code/gitublo", 9),
+            entry(
+                Group::Projects,
+                "trimanote",
+                "~/superconductor/projects/memodou",
+                3,
+            ),
             entry(Group::Branches, "feat/palette", "gitublo", 9),
         ];
         entries.extend(actions(false));
@@ -793,6 +799,17 @@ mod tests {
     }
 
     #[test]
+    fn a_project_is_found_by_its_repository_and_its_folder() {
+        for query in ["trimanote", "memodou"] {
+            assert_eq!(
+                titles(&search(&corpus(), query, None), Group::Projects),
+                vec!["trimanote"],
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
     fn scattered_letters_find_nothing() {
         let r = search(&corpus(), "fzul", None);
         assert!(r.groups.is_empty(), "{:?}", r.groups);
@@ -829,7 +846,7 @@ mod tests {
         let r = search(&corpus(), "  ", None);
         assert_eq!(
             titles(&r, Group::Projects),
-            vec!["gitublo", "order-service"]
+            vec!["gitublo", "order-service", "trimanote"]
         );
         assert!(r.groups.iter().all(|(g, _, _)| *g != Group::Commits));
     }

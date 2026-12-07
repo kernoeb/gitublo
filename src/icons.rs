@@ -39,6 +39,9 @@ pub fn gitlab(size: f32, color: AdaptiveColor) -> Svg {
 pub fn github(size: f32, color: AdaptiveColor) -> Svg {
     markup(GITHUB, size, color)
 }
+pub fn bot(size: f32, color: AdaptiveColor) -> Svg {
+    icon(Lucide::Bot, size, color)
+}
 pub fn lock(size: f32, color: AdaptiveColor) -> Svg {
     icon(Lucide::Lock, size, color)
 }

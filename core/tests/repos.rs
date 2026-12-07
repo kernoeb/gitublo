@@ -256,7 +256,8 @@ fn project_fields_and_no_writes() {
         "the repository was written to"
     );
 
-    assert_eq!(p.name, "Proj");
+    // The folder is Proj, the repository on the server is shop.
+    assert_eq!(p.name, "shop");
     assert_eq!(p.latest_tag.as_deref(), Some("v1.0.0-rc-1"));
     assert_eq!(p.commits_since_tag, 2);
     assert_eq!(p.stashes, 1);

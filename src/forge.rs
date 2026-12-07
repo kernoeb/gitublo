@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gitublo_core::{
-    Api, Avatars, Fixture, Http, Known, MergeRequest, Pipeline, Project, Remote, RemoteKind,
-    Visibility,
+    Api, Avatars, Fixture, Http, Known, Lookups, MergeRequest, Pipeline, Project, Remote,
+    RemoteKind, Source, Visibility,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -139,6 +139,8 @@ pub enum Ask {
         /// The commit whose history names them: GitHub finds pictures by commit.
         tip: Option<String>,
         size: u32,
+        /// Where else to look when the server has no picture.
+        lookups: Lookups,
     },
 }
 
@@ -216,13 +218,24 @@ fn answer(api: &(dyn Api + Send + Sync), rx: &Receiver<Ask>, tx: &UnboundedSende
                 emails,
                 tip,
                 size,
-            } => find_avatars(api, &avatars, &remote, &emails, tip.as_deref(), size, tx),
+                lookups,
+            } => find_avatars(
+                api,
+                &avatars,
+                &remote,
+                &emails,
+                tip.as_deref(),
+                size,
+                lookups,
+                tx,
+            ),
         }
     }
 }
 
 /// Sends the picture of each email: from the disk when it is there, else
-/// from the server, which is asked once per person.
+/// from the sources `lookups` allow, which are asked once per person.
+#[allow(clippy::too_many_arguments)]
 fn find_avatars(
     api: &(dyn Api + Send + Sync),
     avatars: &Avatars,
@@ -230,6 +243,7 @@ fn find_avatars(
     emails: &[String],
     tip: Option<&str>,
     size: u32,
+    lookups: Lookups,
     tx: &UnboundedSender<Detail>,
 ) {
     let host = remote.host.as_str();
@@ -246,11 +260,15 @@ fn find_avatars(
             Known::Unknown => unknown.push(email),
         }
     }
-    if unknown.is_empty() || !api.available(remote.kind, host) {
+    let sources =
+        gitublo_core::sources(remote.kind, host, api.available(remote.kind, host), lookups);
+    let assistant = unknown.iter().any(|e| gitublo_core::is_assistant(e));
+    if unknown.is_empty() || (sources.is_empty() && !assistant) {
         return;
     }
+    let forge = sources.contains(&Source::Forge);
     let urls: Vec<(String, Option<String>)> = match remote.kind {
-        RemoteKind::GitLab => unknown
+        RemoteKind::GitLab if forge => unknown
             .iter()
             .map(|e| {
                 let url = gitublo_core::gitlab_avatar(api, host, e, size)
@@ -260,7 +278,7 @@ fn find_avatars(
                 (e.clone(), url)
             })
             .collect(),
-        RemoteKind::GitHub => {
+        RemoteKind::GitHub if forge => {
             let found = tip
                 .map(|sha| gitublo_core::github_avatars(api, remote, sha, size))
                 .transpose()
@@ -274,17 +292,22 @@ fn find_avatars(
                 })
                 .collect()
         }
-        RemoteKind::Other => return,
+        _ => unknown.into_iter().map(|e| (e, None)).collect(),
     };
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..WORKERS.min(urls.len()) {
             s.spawn(|| {
                 while let Some((email, url)) = urls.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let path = url.as_deref().and_then(|u| {
-                        let bytes = api.fetch(u).map_err(|e| log::debug!("avatar: {e}")).ok()?;
-                        avatars.store(host, email, &bytes, size)
-                    });
+                    let path = gitublo_core::find_picture(
+                        api,
+                        avatars,
+                        host,
+                        email,
+                        url.as_deref(),
+                        &gitublo_core::sources_for(&sources, email),
+                        size,
+                    );
                     if path.is_none() {
                         avatars.mark_missing(host, email);
                     }

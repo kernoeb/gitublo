@@ -8,7 +8,7 @@ use chrono::{Local, NaiveDate, NaiveTime, TimeZone};
 
 use crate::remote::{Hosts, parse_remote_with};
 use crate::status::{Status, files, numstat, status, summary};
-use crate::{ChangeSummary, Error, FileStatus, Project, Worktree, git, gitx};
+use crate::{ChangeSummary, Error, FileStatus, Project, Remote, Worktree, git, gitx};
 
 /// Days in `Project::activity`.
 pub const ACTIVITY_DAYS: usize = 14;
@@ -112,10 +112,7 @@ pub fn load_project_with(path: &Path, hosts: &Hosts) -> Result<Project, Error> {
         let main = &worktrees[0];
         Ok(Project {
             id: path.to_string_lossy().into_owned(),
-            name: path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            name: display_name(&path, remote.as_ref()),
             path: path.clone(),
             root,
             branch: main.branch.clone().unwrap_or_else(|| "(detached)".into()),
@@ -135,6 +132,29 @@ pub fn load_project_with(path: &Path, hosts: &Hosts) -> Result<Project, Error> {
 
 /// Discovers the repositories under `roots` and loads them all in parallel.
 ///
+/// The name a project shows: its repository's, the last part of the origin
+/// remote's path, else its folder's. A clone in `~/work/memodou` of
+/// `acme/trimanote` is "trimanote".
+#[must_use]
+pub fn display_name(path: &Path, remote: Option<&Remote>) -> String {
+    let from_remote = remote
+        .and_then(|r| r.path.rsplit('/').next())
+        .map(|n| n.strip_suffix(".git").unwrap_or(n))
+        .filter(|n| !n.is_empty());
+    match from_remote {
+        Some(n) => n.to_owned(),
+        None => folder_name(path),
+    }
+}
+
+/// The last part of a path, as the file manager shows it.
+#[must_use]
+pub fn folder_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 /// Each project's `root` is the name of the root it was found under.
 /// The order follows `discover`.
 #[must_use]
@@ -380,4 +400,34 @@ fn stash_count(path: &Path) -> u32 {
     fs::read(path.join(".git/logs/refs/stash")).map_or(0, |d| {
         u32::try_from(memchr::memchr_iter(b'\n', &d).count()).unwrap_or(u32::MAX)
     })
+}
+
+#[cfg(test)]
+mod naming_tests {
+    use super::*;
+    use crate::RemoteKind;
+
+    fn remote(path: &str) -> Remote {
+        Remote {
+            host: "github.com".into(),
+            path: path.into(),
+            kind: RemoteKind::GitHub,
+            web_url: format!("https://github.com/{path}"),
+        }
+    }
+
+    #[test]
+    fn a_project_is_named_after_its_repository() {
+        let folder = Path::new("/Users/ann/superconductor/projects/memodou");
+        assert_eq!(
+            display_name(folder, Some(&remote("acme/trimanote"))),
+            "trimanote"
+        );
+        assert_eq!(
+            display_name(folder, Some(&remote("acme/tools/trimanote.git"))),
+            "trimanote"
+        );
+        assert_eq!(display_name(folder, None), "memodou");
+        assert_eq!(folder_name(folder), "memodou");
+    }
 }

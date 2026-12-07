@@ -107,8 +107,15 @@ impl Api for Fixture {
         let rest = url
             .strip_prefix("https://")
             .ok_or_else(|| ForgeError::Failed("not HTTPS".into()))?;
-        let rest = rest.split(['?', '#']).next().unwrap_or_default();
+        let rest = rest.split('#').next().unwrap_or_default();
+        let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
         let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        // A picture found by email has the query in its file name.
+        if !query.is_empty()
+            && let Ok(body) = self.read(host, &format!("{path}@{}", query.replace('/', "%2F")))
+        {
+            return Ok(body);
+        }
         self.read(host, path)
     }
 }
@@ -811,7 +818,7 @@ pub fn github_avatars(
 }
 
 /// A value for a URL query: letters, digits and `-._~` stay, the rest is escaped.
-fn query_value(v: &str) -> String {
+pub(crate) fn query_value(v: &str) -> String {
     let mut out = String::with_capacity(v.len());
     for b in v.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {

@@ -19,10 +19,10 @@
 
 Gitublo has one window. The project list is always on the left, and the project you pick fills the rest.
 
-- **Project list**: your favourites first. **Changed** shows the projects with uncommitted changes in any worktree, the most recent first, with the number of changed files. **All** shows every project, grouped by the server of its `origin` remote, such as `github.com` or your GitLab server. Projects with no remote go in "Local only". Press a group's heading to fold it. Right-click a project to star it, move it to a category of your own, hide it or show it in Finder.
+- **Project list**: your favourites first. **Changed** shows the projects with uncommitted changes in any worktree, the most recent first, with the number of changed files. **All** shows every project, grouped by the server of its `origin` remote, such as `github.com` or your GitLab server. Projects with no remote go in "Local only". Each project shows the name of its repository on the server, else the name of its folder. When 2 projects show the same name, such as one repository cloned twice, a grey hint after the name tells them apart: the folder name, else the end of the folder path. Point at a project to see its folder. Press a group's heading to fold it. Right-click a project to star it, move it to a category of your own, hide it or show it in Finder.
 - **Branches and worktrees**: each worktree, and each branch with an open merge request, with its pipeline: ✓ passed, ✕ failed, • running. A worktree whose branch is already merged, by a merge commit or a squash, says "merged" so you can clean it up.
 - **Uncommitted changes and the whole branch**: the changes of the selected worktree, or every change of its branch since it left the default branch.
-- **History**: the commits of the branch, with their type, their authors and their profile pictures from GitLab or GitHub. Select a commit to read its full message and its files.
+- **History**: the commits of the branch, with their type, their authors and their profile pictures from GitLab, GitHub or Gravatar. Select a commit to read its full message and its files.
 - **Diffs down to the character**: one file at a time, unified or side by side, with changes highlighted by line, word or character. **Diff options** also hides whitespace changes, wraps long lines or shows the whole file. Gitublo keeps your choices.
 - **Merge requests and pull requests**: the title, who merges what, the pipeline with its stages and failed jobs, and the description.
 - **Issues**: a key such as `SHOP-142` in the branch name, the merge request's title or its description opens the issue. See `issue_url` in the configuration.
@@ -48,9 +48,19 @@ Gitublo makes these requests:
 - one more per merge request of a local branch, for its pipeline (2 on GitHub: the pull request, then its checks). For the project on screen, one more per open merge request.
 - when a project opens: one for its visibility (private, internal or public), at most once a day
 - when the merge request panel opens: the pipeline and its jobs (100 jobs per request), then again every 10 seconds while the pipeline runs
-- once per person: their profile picture. Gitublo keeps it on disk at the size it is drawn, and shows initials for people with no picture.
+- once per person: their profile picture. Gitublo keeps it on disk at the size it is drawn. See [Profile pictures](#profile-pictures).
 
 It reads the merge requests after each scan, every 3 minutes, and when the branches of a project move. Every request is a GET: Gitublo never changes anything on the server.
+
+### Profile pictures
+
+Gitublo looks for each person's picture in this order, and keeps the first it finds:
+
+1. The project's server: GitLab's picture for the email, or the GitHub account that made the commit. This needs a token.
+2. GitHub, by email: the picture of the GitHub account that has this email. It also finds co-authors, which the commits API does not name. For github.com projects this needs no token and no setting. For other servers, Gitublo only does it for assistants and bots, such as Claude Code's `noreply@anthropic.com`, so your colleagues' emails stay on your server. Set `github_by_email` to `true` to do it for everyone.
+3. [Gravatar](https://gravatar.com), by the SHA-256 of the email. Off unless you set `gravatar` to `true`.
+
+Steps 2 and 3 send the email, or its hash, to GitHub or Gravatar. Every request is a GET with no token. A person with no picture shows their initial. A bot or an assistant with no picture, such as an address that starts with `noreply@` or has `[bot]` in it, shows a robot icon. Gitublo asks again about people with no picture after 7 days.
 
 ### Where the token comes from
 
@@ -94,14 +104,27 @@ On Linux, use Ctrl where macOS uses ⌘. Press ⌘/ in the app to see this list.
 | ⌥⌘1 and ⌥⌘2 | Show the projects with changes, or all projects |
 | ⌘R | Scan again and read the merge requests |
 | ⌘1, ⌘2, ⌘3 | Filter branches, commits or files, then use ↑, ↓ and Enter in that list |
-| ↑ and ↓ | Move in the list you used last |
+| N and ⇧N, or ] and [ | Go to the next or previous change in the diff |
 | ⇧⌘M | Open or close the merge request |
 | ⇧⌘F | Show the worktree's folder in Finder |
 | ⌘I | Open the issue |
 | ⌘O | Open the merge request, or the project, in the browser |
 | ⌥⌘D | Diff options |
 | ⇧⌘D | Unified or side by side diff |
-| Esc | Close the menu or the merge request |
+
+The window has 5 panes, left to right: the projects, the branches, the history, the files and the diff. Gitublo works from the keyboard, as Finder's column view does. The pane the keyboard is in shows its selected row in blue, the others in grey.
+
+| Keys | What they do |
+|---|---|
+| ← and → | Go to the previous or next pane |
+| ↑ and ↓ | Move in the pane: the rest of the window follows at once. In the diff, scroll it. |
+| Page Up and Page Down | Move 10 rows, or a page of the diff |
+| Home and End, or ⌥↑ and ⌥↓ | Go to the first or last row |
+| Enter | Go to the next pane |
+| Esc | Close the menu or the merge request, else go back one pane. In a filter, clear it, then leave it. |
+| Letters, in the project list | Go to the project whose name starts with them |
+
+Opening a project from anywhere, such as the search, selects it in the project list and scrolls the list to it. A project that the list does not show, such as one with no changes in **Changed**, shows alone under "Opened" at the top. The list mode stays as you chose it.
 
 In the sheets that add folders and repositories:
 
@@ -167,7 +190,9 @@ Gitublo keeps its settings in `~/.config/gitublo/config.json` (or `$XDG_CONFIG_H
   "categories": [],
   "assignments": {},
   "hidden": [],
-  "issue_url": "https://issues.example.com/browse/{key}"
+  "issue_url": "https://issues.example.com/browse/{key}",
+  "gravatar": false,
+  "github_by_email": false
 }
 ```
 
@@ -182,6 +207,8 @@ Gitublo keeps its settings in `~/.config/gitublo/config.json` (or `$XDG_CONFIG_H
 | `categories` | Categories you created. Each server is a category too. |
 | `assignments` | Project path to category, when it is not the project's server. |
 | `hidden` | Projects left out of the lists, by path. |
+| `gravatar` | Look for profile pictures on Gravatar when the project's server has none. Default: `false`. |
+| `github_by_email` | Look for everyone's profile picture on GitHub by email when the project's server has none. Default: `false`: only assistants and bots are looked up. github.com projects always do. |
 | `issue_url` | Where an issue key such as `SHOP-142` opens, with `{key}` where the key goes. Without it, a link that holds the key in the merge request's description opens, else a `#123` opens that issue on GitLab or GitHub. |
 
 The app also keeps your choices here: the list mode, folded groups and the diff options.

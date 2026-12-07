@@ -12,6 +12,7 @@ mod issue;
 mod keys;
 mod merge_requests;
 mod mr_panel;
+mod nav;
 mod palette;
 mod project;
 mod search;
@@ -117,6 +118,46 @@ pub(crate) struct Ctx {
     indexer: Sender<search::IndexJob>,
     /// What the open project screen lets the palette change.
     pub screen: Rc<RefCell<Option<project::Controls>>>,
+    /// The pane the arrow keys move in.
+    pub pane: Signal<Pane>,
+    /// The rows of the project list on screen, by project id.
+    pub project_rows: Rc<RefCell<HashMap<String, ElementRef>>>,
+    pub project_list: ElementRef,
+    /// The next opening came from the list itself (a press, an arrow): the
+    /// list only keeps the row in view, rather than centring it.
+    pub opened_in_list: Rc<Cell<bool>>,
+    /// Letters typed in the project list, and when the last came.
+    pub typed: Rc<RefCell<(String, Option<Instant>)>>,
+}
+
+/// The panes of the window, left to right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pane {
+    Projects,
+    Branches,
+    History,
+    Files,
+    Diff,
+}
+
+impl Pane {
+    const ALL: [Pane; 5] = [
+        Pane::Projects,
+        Pane::Branches,
+        Pane::History,
+        Pane::Files,
+        Pane::Diff,
+    ];
+
+    pub fn next(self) -> Option<Pane> {
+        let at = Pane::ALL.iter().position(|p| *p == self)?;
+        Pane::ALL.get(at + 1).copied()
+    }
+
+    pub fn previous(self) -> Option<Pane> {
+        let at = Pane::ALL.iter().position(|p| *p == self)?;
+        at.checked_sub(1).map(|i| Pane::ALL[i])
+    }
 }
 
 /// Pipelines read for the merge request panel, by project id and number.
@@ -227,11 +268,16 @@ impl Ctx {
         } else {
             36
         };
+        let lookups = self.prefs.with_untracked(|p| gitublo_core::Lookups {
+            github_by_email: p.github_by_email,
+            gravatar: p.gravatar,
+        });
         let _ = self.ask.send(forge::Ask::Avatars {
             remote: remote.clone(),
             emails: fresh,
             tip,
             size,
+            lookups,
         });
     }
 
@@ -280,6 +326,11 @@ impl Ctx {
     /// Opens the project `id` and shows `focus` in it. A project already open
     /// shows it in place.
     pub fn go(&self, id: &str, focus: Option<Focus>) {
+        self.pane.set(match &focus {
+            None => Pane::Projects,
+            Some(Focus::Worktree(_) | Focus::MergeRequest { .. }) => Pane::Branches,
+            Some(Focus::Commit(_)) => Pane::History,
+        });
         let open_here = self.open.with_untracked(|o| o.as_deref() == Some(id));
         let screen = *self.screen.borrow();
         if let (true, Some(screen)) = (open_here, screen) {
@@ -456,9 +507,15 @@ pub fn App() -> impl IntoElement {
         commit_index,
         indexer,
         screen: Rc::new(RefCell::new(None)),
+        pane: signal(Pane::Projects),
+        project_rows: Rc::default(),
+        project_list: element_ref(),
+        opened_in_list: Rc::new(Cell::new(false)),
+        typed: Rc::default(),
     };
     keys::menu(&ctx);
     keys::bind(&ctx);
+    nav::bind(&ctx);
     folders::run_jobs(&ctx, jobs_rx);
     add_sheet::find_suggestions(&ctx);
     {
@@ -470,6 +527,13 @@ pub fn App() -> impl IntoElement {
                 // them again, each with its pipeline.
                 let open = ctx.open.get_untracked();
                 let has_open = fetched.iter().any(|(id, _)| Some(id) == open.as_ref());
+                // A refresh that finds the same merge requests changes nothing.
+                let fetched: Vec<_> = mrs.with_untracked(|m| {
+                    fetched
+                        .into_iter()
+                        .filter(|(id, list)| m.get(id) != Some(list))
+                        .collect()
+                });
                 batch(|| {
                     if !fetched.is_empty() {
                         mrs.update(|m| m.extend(fetched));
@@ -594,12 +658,25 @@ fn take_detail(ctx: &Ctx, d: forge::Detail) {
                 });
             }
         }
-        forge::Detail::Pipeline(id, number, found) => ctx.pipelines.update(|m| {
-            m.insert((id, number), found);
-        }),
-        forge::Detail::Avatar(host, email, path) => ctx.pictures.update(|m| {
-            m.insert(picture_key(&host, &email), path);
-        }),
+        forge::Detail::Pipeline(id, number, found) => {
+            let key = (id, number);
+            if ctx
+                .pipelines
+                .with_untracked(|m| m.get(&key) != Some(&found))
+            {
+                ctx.pipelines.update(|m| {
+                    m.insert(key, found);
+                });
+            }
+        }
+        forge::Detail::Avatar(host, email, path) => {
+            let key = picture_key(&host, &email);
+            if ctx.pictures.with_untracked(|m| m.get(&key) != Some(&path)) {
+                ctx.pictures.update(|m| {
+                    m.insert(key, path);
+                });
+            }
+        }
     }
 }
 
@@ -742,6 +819,7 @@ fn apply(ctx: &Ctx, events: Vec<Event>, started: Instant) {
                 }
                 Event::Changed(p) => {
                     let p = *p;
+                    log::debug!("{} reloaded", p.name);
                     let (moved, new_head) = ctx.projects.with_untracked(|ps| {
                         let old = ps.iter().find(|old| old.id == p.id);
                         (
@@ -756,13 +834,18 @@ fn apply(ctx: &Ctx, events: Vec<Event>, started: Instant) {
                         ctx.refresh_project(&p);
                     }
                     ctx.last_change.set(Some(now()));
+                    // The files under an equal project may still have changed:
+                    // the open screen reads them again, and keeps what is equal.
                     ctx.reloads
                         .update(|r| *r.entry(p.id.clone()).or_default() += 1);
-                    ctx.projects
-                        .update(|ps| match ps.iter_mut().find(|old| old.id == p.id) {
-                            Some(old) => *old = p,
-                            None => ps.push(p),
-                        });
+                    let same = ctx.projects.with_untracked(|ps| ps.contains(&p));
+                    if !same {
+                        ctx.projects
+                            .update(|ps| match ps.iter_mut().find(|old| old.id == p.id) {
+                                Some(old) => *old = p,
+                                None => ps.push(p),
+                            });
+                    }
                 }
                 Event::Added(p) => {
                     let p = *p;

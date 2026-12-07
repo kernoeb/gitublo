@@ -1,20 +1,23 @@
 //! The project list, always on the left: favourites, then the projects with
 //! changes, or every project grouped by server.
 
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gitublo_core::Project;
 use nsh_core::element::desktop::{MenuItem, popup_menu};
 use nsh_core::prelude::*;
 
-use crate::Ctx;
 use crate::data::{Prefs, default_category};
 use crate::icons;
+use crate::nav::Move;
 use crate::style::{
-    ACCENT, CHROME, DIM, FAINT, FG, FG3, FIELD, GREEN, GREY, c, ca, changed, hairline, plural,
+    CHROME, DIM, FAINT, FG, FG3, FIELD, GREEN, GREY, c, changed, hairline, plural, selection,
     white_a,
 };
+use crate::widgets::SelectableRow;
 use crate::widgets::{key_cap, label, tile};
+use crate::{Ctx, Pane};
 
 pub const WIDTH: f32 = 250.0;
 /// The group of hidden projects in the full list. It starts folded, so the
@@ -45,8 +48,44 @@ struct Group {
     rows: Vec<usize>,
 }
 
-/// The groups the list shows, in order.
-fn groups(ps: &[Project], prefs: &Prefs) -> Vec<Group> {
+/// The group that holds the open project when the list would not show it:
+/// it stays in view without changing the list mode.
+const OPENED: &str = "Opened";
+
+/// The groups the list shows, in order. An open project the list would
+/// not show (no changes, hidden, in a folded group) comes first, alone.
+fn groups(ps: &[Project], prefs: &Prefs, open: Option<&str>) -> Vec<Group> {
+    let mut out = list_groups(ps, prefs);
+    let shown = |i: usize| {
+        out.iter()
+            .any(|g| !(g.foldable && folded(prefs, &g.name)) && g.rows.contains(&i))
+    };
+    if let Some(i) = open.and_then(|id| ps.iter().position(|p| p.id == id))
+        && !shown(i)
+    {
+        out.insert(
+            0,
+            Group {
+                name: OPENED.into(),
+                foldable: false,
+                rows: vec![i],
+            },
+        );
+    }
+    out
+}
+
+/// The projects in the order the list shows them, by index: what the arrow
+/// keys walk.
+fn order(ps: &[Project], prefs: &Prefs, open: Option<&str>) -> Vec<usize> {
+    groups(ps, prefs, open)
+        .into_iter()
+        .filter(|g| !(g.foldable && folded(prefs, &g.name)))
+        .flat_map(|g| g.rows)
+        .collect()
+}
+
+fn list_groups(ps: &[Project], prefs: &Prefs) -> Vec<Group> {
     let shown = |p: &Project| !prefs.is_hidden(&p.id);
     let favourites: Vec<usize> = prefs
         .favourites
@@ -109,6 +148,10 @@ fn folded(prefs: &Prefs, group: &str) -> bool {
 
 pub fn sidebar(ctx: &Ctx) -> View {
     let palette = ctx.palette;
+    // Follows the list's offset on the UI thread: the divider under the tabs
+    // fades in as soon as the list slides under them.
+    let offset = animated_value(0.0);
+    reveal_open(ctx);
     view()
         .w(px(WIDTH))
         .flex_none()
@@ -137,13 +180,13 @@ pub fn sidebar(ctx: &Ctx) -> View {
                     .child(key_cap("mod+k")),
             ),
         )
-        .child(tabs(ctx))
-        .child(list(ctx))
+        .child(tabs(ctx, &offset))
+        .child(list(ctx, &offset))
         .child(footer(ctx))
 }
 
 /// "Changed" and "All": two quiet words, the chosen one brighter.
-fn tabs(ctx: &Ctx) -> View {
+fn tabs(ctx: &Ctx, offset: &AnimatedValue) -> View {
     let owned = ctx.clone();
     let tab = move |name: &'static str, all: bool, keys: &'static str| {
         let ctx = owned.clone();
@@ -178,6 +221,7 @@ fn tabs(ctx: &Ctx) -> View {
         })
     };
     view()
+        .relative()
         .flex_row()
         .items_center()
         .gap(px(14.0))
@@ -186,6 +230,18 @@ fn tabs(ctx: &Ctx) -> View {
         .px(px(crate::CONTROLS_X))
         .child(tab("Changed", false, "alt+mod+1"))
         .child(tab("All", true, "alt+mod+2"))
+        .child(
+            view()
+                .absolute()
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .h(px(1.0))
+                .bg(hairline())
+                .pointer_events(PointerEvents::None)
+                .test_id("tabs-divider")
+                .bind_opacity(&offset.interpolate(&[0.0, 6.0], &[0.0, 1.0])),
+        )
 }
 
 pub fn set_show_all(ctx: &Ctx, all: bool) {
@@ -194,16 +250,19 @@ pub fn set_show_all(ctx: &Ctx, all: bool) {
     }
 }
 
-fn list(ctx: &Ctx) -> Scroll {
+fn list(ctx: &Ctx, offset: &AnimatedValue) -> Scroll {
+    let handle = ctx.project_list;
     let ctx = ctx.clone();
     let body = dynamic(move || {
         let (ps, prefs) = (ctx.projects.get(), ctx.prefs.get());
         // The selected row is semibold: the list is drawn again.
-        ctx.open.with(|_| ());
+        let open = ctx.open.get();
+        ctx.project_rows.borrow_mut().clear();
         if !ctx.progress.get().loaded {
             return view();
         }
-        let groups = groups(&ps, &prefs);
+        let groups = groups(&ps, &prefs, open.as_deref());
+        let hints = twin_hints(&ps);
         let mut out = view().gap(px(1.0)).pb(px(10.0));
         for g in groups {
             let is_folded = g.foldable && folded(&prefs, &g.name);
@@ -219,7 +278,7 @@ fn list(ctx: &Ctx) -> Scroll {
                 );
             }
             for i in g.rows {
-                out = out.child(row(&ctx, &ps[i]));
+                out = out.child(row(&ctx, &ps[i], hints.get(&ps[i].id).cloned()));
             }
         }
         out
@@ -227,6 +286,9 @@ fn list(ctx: &Ctx) -> Scroll {
     scroll()
         .flex_1()
         .min_h(px(0.0))
+        .scroll_value(offset)
+        .element_ref(&handle)
+        .test_id("project-list")
         .child(view().px(px(crate::CONTROLS_X - 8.0)).child(body))
 }
 
@@ -254,7 +316,7 @@ fn heading(ctx: &Ctx, g: &Group, is_folded: bool) -> View {
         })
 }
 
-fn row(ctx: &Ctx, p: &Project) -> View {
+fn row(ctx: &Ctx, p: &Project, hint: Option<String>) -> View {
     let open = ctx.open;
     let id = p.id.clone();
     let selected = {
@@ -264,7 +326,11 @@ fn row(ctx: &Ctx, p: &Project) -> View {
     let files = files_changed(p);
     let menu = (ctx.clone(), id.clone());
     let on = selected.clone();
+    let (pane, in_list) = (ctx.pane, ctx.opened_in_list.clone());
+    let handle = element_ref();
+    ctx.project_rows.borrow_mut().insert(id.clone(), handle);
     view()
+        .element_ref(&handle)
         .h(px(30.0))
         .flex_row()
         .items_center()
@@ -272,24 +338,45 @@ fn row(ctx: &Ctx, p: &Project) -> View {
         .px(px(8.0))
         .rounded(px(7.0))
         .cursor(Cursor::Pointer)
-        .bg(move || if on() { ca(ACCENT, 0.16) } else { white_a(0.0) })
-        .hover(|s| s.bg(white_a(0.05)))
-        .on_press(move || open.set(Some(id.clone())))
+        .selected_bg(
+            move || on().then(|| selection(pane.get() == Pane::Projects)),
+            white_a(0.05),
+        )
+        .on_press(move || {
+            in_list.set(true);
+            pane.set(Pane::Projects);
+            open.set(Some(id.clone()));
+        })
         .on_context_menu(move |_: &ContextMenuEvent| project_menu(&menu.0, &menu.1))
         .test_id(&format!("project-{}", p.name))
+        .tooltip(crate::widgets::tip(crate::style::tilde(&p.path)))
         .child(tile(&p.name, 18.0))
         .child(
-            text(p.name.clone())
+            view()
                 .flex_1()
                 .min_w(px(0.0))
-                .truncate()
-                .text_size(px(13.0))
-                .text_color(c(FG3))
-                .font_weight(if untracked(&selected) {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                }),
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    text(p.name.clone())
+                        .min_w(px(0.0))
+                        .flex_shrink(0.001)
+                        .truncate()
+                        .text_size(px(13.0))
+                        .text_color(c(FG3))
+                        .font_weight(if untracked(&selected) {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        }),
+                )
+                .child(hint.map(|h| {
+                    label(format!("· {h}"), 12.0, GREY)
+                        .truncate()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0)
+                })),
         )
         .child((files > 0).then(|| {
             label(plural(files as usize, "file", "files"), 11.0, GREY)
@@ -466,4 +553,323 @@ pub fn show_folder(path: std::path::PathBuf) {
             log::warn!("could not open the folder: {e}");
         }
     });
+}
+
+/// What tells apart projects that show the same name, by id: the shortest
+/// that works, the folder's name when it differs, else the end of the parent
+/// folder's path, else the server. A name alone in the list has none.
+fn twin_hints(ps: &[Project]) -> HashMap<String, String> {
+    let mut by_name: HashMap<String, Vec<&Project>> = HashMap::new();
+    for p in ps {
+        by_name.entry(p.name.to_lowercase()).or_default().push(p);
+    }
+    let mut out = HashMap::new();
+    for twins in by_name.into_values().filter(|t| t.len() > 1) {
+        let folders: Vec<String> = twins
+            .iter()
+            .map(|p| gitublo_core::folder_name(&p.path))
+            .collect();
+        if all_differ(&folders) {
+            for (p, folder) in twins.iter().zip(folders) {
+                if !folder.eq_ignore_ascii_case(&p.name) {
+                    out.insert(p.id.clone(), folder);
+                }
+            }
+            continue;
+        }
+        let parents: Vec<Vec<String>> = twins
+            .iter()
+            .map(|p| {
+                p.path
+                    .parent()
+                    .map(|d| {
+                        d.components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        let deepest = parents.iter().map(Vec::len).max().unwrap_or(0);
+        let ends = (1..=deepest).map(|n| {
+            parents
+                .iter()
+                .map(|parts| parts[parts.len().saturating_sub(n)..].join("/"))
+                .collect::<Vec<String>>()
+        });
+        let hints = ends.into_iter().find(|e| all_differ(e)).unwrap_or_else(|| {
+            twins
+                .iter()
+                .map(|p| {
+                    p.remote
+                        .as_ref()
+                        .map_or_else(|| "local".to_owned(), |r| r.host.clone())
+                })
+                .collect()
+        });
+        for (p, hint) in twins.iter().zip(hints) {
+            out.insert(p.id.clone(), hint.trim_start_matches('/').to_owned());
+        }
+    }
+    out
+}
+
+fn all_differ(names: &[String]) -> bool {
+    let set: HashSet<String> = names.iter().map(|n| n.to_lowercase()).collect();
+    set.len() == names.len()
+}
+
+/// Keeps the open project in view. Opened from elsewhere (the palette, a
+/// link, the last session), it comes to the middle of the list; opened in
+/// the list, the list moves only as much as it must.
+fn reveal_open(ctx: &Ctx) {
+    let ctx = ctx.clone();
+    effect(move || {
+        let open = ctx.open.get();
+        ctx.prefs.with(|p| p.show_all);
+        let loaded = ctx.progress.with(|p| p.loaded);
+        let (Some(id), true) = (open, loaded) else {
+            return;
+        };
+        let nearest = ctx.opened_in_list.replace(false);
+        let first = untracked(|| {
+            ctx.prefs.with(|prefs| {
+                ctx.projects.with(|ps| {
+                    order(ps, prefs, Some(&id))
+                        .first()
+                        .is_some_and(|&i| ps[i].id == id)
+                })
+            })
+        });
+        let (rows, list) = (ctx.project_rows.clone(), ctx.project_list);
+        // After the list has drawn the row.
+        set_timeout(std::time::Duration::from_millis(30), move || {
+            // The first row shows its group's heading too.
+            if first {
+                list.scroll_to(point(Points(0.0), Points(0.0)), nearest);
+                return;
+            }
+            let Some(row) = rows.borrow().get(&id).copied() else {
+                return;
+            };
+            let mut options = RevealOptions::default();
+            options.vertical = if nearest {
+                ScrollAlignment::Nearest
+            } else {
+                ScrollAlignment::Center
+            };
+            options.animated = nearest;
+            row.reveal(options);
+        });
+    });
+}
+
+/// Opens the project above or below the open one, as the list shows them.
+pub fn move_selection(ctx: &Ctx, mv: Move) {
+    let open = ctx.open.get_untracked();
+    let ids: Vec<String> = ctx.prefs.with_untracked(|prefs| {
+        ctx.projects.with_untracked(|ps| {
+            order(ps, prefs, open.as_deref())
+                .into_iter()
+                .map(|i| ps[i].id.clone())
+                .collect()
+        })
+    });
+    let at = open
+        .as_ref()
+        .and_then(|o| ids.iter().position(|id| id == o));
+    if let Some(next) = mv.apply(at, ids.len())
+        && Some(next) != at
+    {
+        ctx.opened_in_list.set(true);
+        ctx.open.set(Some(ids[next].clone()));
+    }
+}
+
+/// Letters typed within this time make one prefix, as in Finder.
+const TYPE_AHEAD: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Opens the first project whose name starts with the letters typed so far.
+pub fn type_ahead(ctx: &Ctx, ch: char) {
+    let typed = {
+        let mut t = ctx.typed.borrow_mut();
+        let now = std::time::Instant::now();
+        if t.1.is_none_or(|at| now.duration_since(at) > TYPE_AHEAD) {
+            t.0.clear();
+        }
+        t.0.push(ch.to_ascii_lowercase());
+        t.1 = Some(now);
+        t.0.clone()
+    };
+    let open = ctx.open.get_untracked();
+    let (ids, names): (Vec<String>, Vec<String>) = ctx.prefs.with_untracked(|prefs| {
+        ctx.projects.with_untracked(|ps| {
+            order(ps, prefs, open.as_deref())
+                .into_iter()
+                .map(|i| (ps[i].id.clone(), ps[i].name.clone()))
+                .unzip()
+        })
+    });
+    let at = open
+        .as_ref()
+        .and_then(|o| ids.iter().position(|id| id == o));
+    if let Some(next) = type_ahead_target(&names, at, &typed)
+        && Some(next) != at
+    {
+        ctx.opened_in_list.set(true);
+        ctx.open.set(Some(ids[next].clone()));
+    }
+}
+
+/// The row the letters `typed` go to: the first name that starts with them.
+/// The same letter typed again, with no name starting with it twice, goes
+/// to the next name starting with it.
+fn type_ahead_target(names: &[String], at: Option<usize>, typed: &str) -> Option<usize> {
+    let starts = |i: usize, prefix: &str| names[i].to_lowercase().starts_with(prefix);
+    if let Some(i) = (0..names.len()).find(|&i| starts(i, typed)) {
+        return Some(i);
+    }
+    let first = typed.chars().next()?;
+    if !typed.chars().all(|c| c == first) {
+        return None;
+    }
+    let letter = first.to_string();
+    let from = at.map_or(0, |i| i + 1);
+    (from..names.len())
+        .chain(0..from)
+        .find(|&i| starts(i, &letter))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(name: &str, dirty: bool) -> Project {
+        let changes = gitublo_core::ChangeSummary {
+            files: u32::from(dirty),
+            ..Default::default()
+        };
+        Project {
+            id: format!("/code/{name}"),
+            name: name.to_owned(),
+            path: format!("/code/{name}").into(),
+            root: String::new(),
+            branch: "main".into(),
+            changes: changes.clone(),
+            worktrees: vec![gitublo_core::Worktree {
+                path: format!("/code/{name}").into(),
+                branch: Some("main".into()),
+                is_main: true,
+                changes,
+                sync: None,
+                merged: false,
+            }],
+            sync: None,
+            last_commit: None,
+            activity: Vec::new(),
+            stashes: 0,
+            latest_tag: None,
+            commits_since_tag: 0,
+            remote: None,
+            default_branch: None,
+        }
+    }
+
+    fn clone_of(folder: &str, host: &str, repo: Option<&str>) -> Project {
+        let mut p = project("x", false);
+        p.path = folder.into();
+        p.id = folder.to_owned();
+        p.remote = repo.map(|r| gitublo_core::Remote {
+            host: host.into(),
+            path: r.into(),
+            kind: gitublo_core::RemoteKind::GitHub,
+            web_url: format!("https://{host}/{r}"),
+        });
+        p.name = gitublo_core::display_name(&p.path, p.remote.as_ref());
+        p
+    }
+
+    fn hint(ps: &[Project], id: &str) -> Option<String> {
+        twin_hints(ps).get(id).cloned()
+    }
+
+    #[test]
+    fn twins_get_the_shortest_hint_that_tells_them_apart() {
+        // The same repository cloned in two folders: the folder that differs.
+        let ps = [
+            clone_of("/u/code/trimanote", "github.com", Some("acme/trimanote")),
+            clone_of(
+                "/u/superconductor/projects/memodou",
+                "github.com",
+                Some("acme/trimanote"),
+            ),
+            clone_of("/u/code/other", "github.com", Some("acme/other")),
+        ];
+        assert_eq!(ps[1].name, "trimanote");
+        assert_eq!(hint(&ps, "/u/code/trimanote"), None);
+        assert_eq!(
+            hint(&ps, "/u/superconductor/projects/memodou"),
+            Some("memodou".into())
+        );
+        assert_eq!(hint(&ps, "/u/code/other"), None);
+
+        // The same name on two servers, in folders named alike: the parent folder.
+        let ps = [
+            clone_of("/u/github/api", "github.com", Some("acme/api")),
+            clone_of("/u/gitlab/api", "gitlab.example.com", Some("team/api")),
+        ];
+        assert_eq!(hint(&ps, "/u/github/api"), Some("github".into()));
+        assert_eq!(hint(&ps, "/u/gitlab/api"), Some("gitlab".into()));
+
+        // Parents that end alike: as much of the path as it takes.
+        let ps = [
+            clone_of("/u/a/work/api", "github.com", Some("acme/api")),
+            clone_of("/u/b/work/api", "github.com", Some("acme/api")),
+        ];
+        assert_eq!(hint(&ps, "/u/a/work/api"), Some("a/work".into()));
+
+        // No remote: the folder's name, and twins by folder name.
+        let ps = [
+            clone_of("/u/one/notes", "", None),
+            clone_of("/u/two/notes", "", None),
+        ];
+        assert_eq!(ps[0].name, "notes");
+        assert_eq!(hint(&ps, "/u/two/notes"), Some("two".into()));
+    }
+
+    #[test]
+    fn an_open_project_out_of_the_list_is_pinned_first() {
+        let ps = vec![project("api", true), project("web", false)];
+        let prefs = Prefs::default();
+        let names = |open: Option<&str>| -> Vec<(String, Vec<usize>)> {
+            groups(&ps, &prefs, open)
+                .into_iter()
+                .map(|g| (g.name, g.rows))
+                .collect()
+        };
+        assert_eq!(names(Some("/code/api")), [("Changed".to_owned(), vec![0])]);
+        assert_eq!(
+            names(Some("/code/web")),
+            [
+                ("Opened".to_owned(), vec![1]),
+                ("Changed".to_owned(), vec![0])
+            ]
+        );
+        assert_eq!(order(&ps, &prefs, Some("/code/web")), [1, 0]);
+    }
+
+    #[test]
+    fn typing_goes_to_the_first_name_with_those_letters() {
+        let names: Vec<String> = ["billing", "data", "design", "dotfiles", "shop"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        assert_eq!(type_ahead_target(&names, None, "d"), Some(1));
+        assert_eq!(type_ahead_target(&names, Some(1), "de"), Some(2));
+        // The same letter again walks the names that start with it.
+        assert_eq!(type_ahead_target(&names, Some(1), "dd"), Some(2));
+        assert_eq!(type_ahead_target(&names, Some(3), "dd"), Some(1));
+        assert_eq!(type_ahead_target(&names, None, "x"), None);
+        assert_eq!(type_ahead_target(&names, None, "dx"), None);
+    }
 }

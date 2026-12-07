@@ -60,7 +60,7 @@ pub fn tile(name: &str, size: f32) -> View {
 pub fn key_cap(keys: &str) -> Text {
     text(key_label(keys))
         .flex_none()
-        .text_size(px(11.0))
+        .text_size(px(12.0))
         .text_color(c(DIM))
         .px(px(5.0))
         .rounded(px(4.0))
@@ -72,8 +72,8 @@ pub fn key_cap(keys: &str) -> Text {
 pub fn small_key(keys: &str) -> Text {
     text(key_label(keys))
         .flex_none()
-        .text_size(px(10.0))
-        .line_height(px(15.0))
+        .text_size(px(11.0))
+        .line_height(px(16.0))
         .text_color(c(FAINT))
         .px(px(4.0))
         .rounded(px(4.0))
@@ -153,11 +153,17 @@ pub fn picture_key(host: &str, email: &str) -> String {
     format!("{host}\n{}", email.trim().to_lowercase())
 }
 
-/// A person's picture, or their initial on a colour of their own.
+/// A person's picture, or their initial on a colour of their own (a bot
+/// icon for an assistant).
 pub fn avatar(pictures: Pictures, host: Option<&str>, name: &str, email: &str, size: f32) -> View {
     let key = host.map(|h| picture_key(h, email));
     let initial: String = name.chars().take(1).collect::<String>().to_uppercase();
     let color = person_color(name);
+    let assistant = gitublo_core::is_assistant(email);
+    let path = computed(move || {
+        key.as_ref()
+            .and_then(|k| pictures.with(|p| p.get(k).cloned().flatten()))
+    });
     view()
         .flex_none()
         .size(px(size))
@@ -167,13 +173,16 @@ pub fn avatar(pictures: Pictures, host: Option<&str>, name: &str, email: &str, s
         .items_center()
         .justify_center()
         .child(dynamic(move || {
-            let path = key
-                .as_ref()
-                .and_then(|k| pictures.with(|p| p.get(k).cloned().flatten()));
-            match path {
+            // Only this person's picture draws the avatar again, not another
+            // person's arriving.
+            match path.get() {
                 Some(path) => image(format!("file://{}", path.display()))
                     .size(px(size))
                     .into_element(),
+                // An assistant or a bot reads as one, not as an unknown person.
+                None if assistant => {
+                    crate::icons::bot((size * 0.62).round(), c(0xff_ff_ff)).into_element()
+                }
                 None => label(initial.clone(), (size * 0.5).round(), 0xff_ff_ff)
                     .font_weight(FontWeight::SEMIBOLD)
                     .into_element(),
@@ -273,4 +282,31 @@ pub fn faces(pictures: Pictures, host: Option<&str>, names: &[String], emails: &
                 .border_color(c(BG))
                 .ml(px(if i == 0 { 0.0 } else { -6.0 }))
         }))
+}
+
+/// The background of a row that can be selected: the selection's colour
+/// whenever it is selected, hovered or not, and the hover wash only on the
+/// other rows, so a click shows at once under the pointer.
+pub trait SelectableRow {
+    #[must_use]
+    fn selected_bg(
+        self,
+        selected: impl Fn() -> Option<AdaptiveColor> + 'static,
+        wash: AdaptiveColor,
+    ) -> Self;
+}
+
+impl SelectableRow for View {
+    fn selected_bg(
+        self,
+        selected: impl Fn() -> Option<AdaptiveColor> + 'static,
+        wash: AdaptiveColor,
+    ) -> Self {
+        let hovered = signal(false);
+        self.on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+            .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+            .bg(move || {
+                selected().unwrap_or_else(|| if hovered.get() { wash } else { white_a(0.0) })
+            })
+    }
 }

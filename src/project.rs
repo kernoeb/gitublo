@@ -12,7 +12,9 @@ use gitublo_core::{
     BranchBase, ChangeSummary, ChangedFile, Commit, FileStatus, MergeRequest, PipelineStatus,
     Project, RemoteKind, Visibility,
 };
-use nsh_base::{DiffInline, DiffLayout, DiffViewClasses, diff_view};
+use nsh_base::{
+    DiffInline, DiffLayout, DiffView, DiffViewApi, DiffViewClasses, DiffViewEvent, diff_view,
+};
 use nsh_core::element::desktop::title_bar as window_title_bar;
 use nsh_core::prelude::*;
 
@@ -20,16 +22,18 @@ use crate::data::{self, BIG, Big, Diff, Files};
 use crate::icons;
 use crate::issue::{self, Issue};
 use crate::merge_requests::open_in_browser;
+use crate::nav::Move;
 use crate::sidebar::{file_manager, show_folder};
 use crate::style::{
     ACCENT, AMBER, DIM, FAINT, FG, FG2, FG3, GREEN, GREY, LINK, MONO, MUTED, RED, ago_short, c, ca,
-    changed, date_time, day_label, format_size, hairline, plural, short_type, tag_color, tilde,
-    white_a,
+    changed, date_time, day_label, format_size, hairline, plural, selection, short_type, tag_color,
+    tilde, white_a,
 };
+use crate::widgets::SelectableRow;
 use crate::widgets::{
     Badge, avatar, badge, faces, filter_field, key_cap, label, mono, section, tile, tip,
 };
-use crate::{Ctx, Focus};
+use crate::{Ctx, Focus, Pane};
 
 const MIDDLE_W: f32 = 330.0;
 const FILES_W: f32 = 280.0;
@@ -43,10 +47,16 @@ pub(crate) enum Load<T> {
     Failed(String),
 }
 
-// Every write is news: a reload may bring equal data, and comparing whole diffs costs more than a redraw.
-impl<T> PartialEq for Load<T> {
-    fn eq(&self, _: &Self) -> bool {
-        false
+// A reload that brings the same data must change nothing on screen: equal
+// values notify no one, so nothing is drawn again.
+impl<T: PartialEq> PartialEq for Load<T> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Load::Loading, Load::Loading) => true,
+            (Load::Ready(a), Load::Ready(b)) => a == b,
+            (Load::Failed(a), Load::Failed(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -179,6 +189,9 @@ struct LoadKey {
 pub(crate) struct Screen {
     id: Memo<String>,
     project: Memo<Option<Project>>,
+    /// The server of the project: what avatars need, without the redraws of
+    /// every change to the project.
+    host: Memo<Option<String>>,
     mrs: Memo<Rc<Vec<MergeRequest>>>,
     rows: Memo<Rc<Vec<BranchRow>>>,
     row: Signal<Option<RowKey>>,
@@ -197,9 +210,15 @@ pub(crate) struct Screen {
     commit_q: Signal<String>,
     file_q: Signal<String>,
     fields: [ElementRef; 3],
-    /// The list the arrow keys move in: 0 branches, 1 history, 2 files.
-    active: Signal<usize>,
+    /// The pane the arrow keys move in, the app's.
+    pane: Signal<Pane>,
     history_list: ElementRef,
+    files_list: ElementRef,
+    /// The branch rows on screen, to keep the selected one in view.
+    branch_refs: Stored<std::collections::HashMap<RowKey, ElementRef>>,
+    diff: ComponentRef<DiffView>,
+    /// The height of the diff on screen, for Page Up and Page Down.
+    diff_height: Signal<f32>,
     /// A commit to scroll the history to once it has loaded.
     reveal: Signal<Option<String>>,
 }
@@ -244,6 +263,40 @@ impl Controls {
     pub fn toggle_mr_panel(&self) {
         toggle_panel(self.screen);
     }
+
+    /// Moves the selection of a pane of this screen, or scrolls the diff.
+    pub fn move_in(&self, pane: Pane, mv: Move) {
+        if pane == Pane::Diff {
+            scroll_diff(self.screen, mv);
+        } else {
+            move_in_list(self.screen, pane, mv);
+        }
+    }
+
+    /// Scrolls the diff to the next or previous change.
+    pub fn jump_to_change(&self, next: bool) {
+        let Some(api) = self.screen.diff.api::<DiffViewApi>() else {
+            return;
+        };
+        if next {
+            api.next_hunk();
+        } else {
+            api.previous_hunk();
+        }
+    }
+
+    /// Closes the diff options or the merge request; false when neither shows.
+    pub fn close_overlay(&self) -> bool {
+        let s = self.screen;
+        if s.menu.get_untracked() {
+            s.menu.set(false);
+        } else if s.panel.get_untracked() {
+            s.panel.set(false);
+        } else {
+            return false;
+        }
+        true
+    }
 }
 
 /// Selects a branch row: its own history and changes show.
@@ -262,7 +315,7 @@ fn pick_item(s: Screen, item: Item) {
     batch(|| {
         s.item.set(Some(item));
         s.file.set(None);
-        s.active.set(1);
+        s.pane.set(Pane::History);
     });
 }
 
@@ -378,9 +431,17 @@ fn screen_state(ctx: &Ctx, id: &str) -> Screen {
     let base = signal(Load::<Option<BranchBase>>::Loading);
     let item = signal(None::<Item>);
     let shown = default_item(item, key, changes, base, commits);
+    let pane = ctx.pane;
+    let host = computed(move || {
+        project.with(|p| {
+            p.as_ref()
+                .and_then(|p| p.remote.as_ref().map(|r| r.host.clone()))
+        })
+    });
     Screen {
         id: id_memo,
         project,
+        host,
         mrs,
         rows,
         row,
@@ -399,8 +460,12 @@ fn screen_state(ctx: &Ctx, id: &str) -> Screen {
         commit_q: signal(String::new()),
         file_q: signal(String::new()),
         fields: [element_ref(), element_ref(), element_ref()],
-        active: signal(1),
+        pane,
         history_list: element_ref(),
+        files_list: element_ref(),
+        branch_refs: stored(std::collections::HashMap::new()),
+        diff: component_ref::<DiffView>(),
+        diff_height: signal(0.0),
         reveal: signal(None),
     }
 }
@@ -530,6 +595,9 @@ const MISSING: &str = "This branch is not on this machine yet";
 /// Loads the files and patch of the whole branch or of a commit when chosen.
 fn load_item(s: Screen) {
     let generation = Rc::new(Cell::new(0u64));
+    let last = Rc::new(std::cell::RefCell::new(
+        None::<(PathBuf, Result<String, BranchBase>)>,
+    ));
     effect(move || {
         let item = s.shown.get();
         let folder = s.key.with(|k| k.as_ref().map(|k| k.folder.clone()));
@@ -544,7 +612,13 @@ fn load_item(s: Screen) {
             },
             _ => return,
         };
-        untracked(|| s.item_files.set(Load::Loading));
+        // Only another commit or branch blanks the files: a reload of the same
+        // one keeps them on screen until the new ones come.
+        let again = (folder.clone(), target.clone());
+        if last.borrow().as_ref() != Some(&again) {
+            untracked(|| s.item_files.set(Load::Loading));
+            *last.borrow_mut() = Some(again);
+        }
         let latest = generation.clone();
         spawn(async move {
             let loaded = blocking(move || match target {
@@ -719,14 +793,10 @@ fn title_bar(ctx: &Ctx, s: Screen) -> View {
                 .rounded(px(7.0))
                 .cursor(Cursor::Pointer)
                 .window_drag(false)
-                .bg(move || {
-                    if panel.get() {
-                        ca(ACCENT, 0.16)
-                    } else {
-                        white_a(0.0)
-                    }
-                })
-                .hover(|st| st.bg(white_a(0.06)))
+                .selected_bg(
+                    move || (panel.get()).then(|| ca(ACCENT, 0.16)),
+                    white_a(0.06),
+                )
                 .label(format!("Show merge request {}", m.reference()))
                 .test_id("mr-button")
                 .on_press(move || toggle_panel(s))
@@ -889,6 +959,7 @@ fn branch_list(ctx: &Ctx, s: Screen) -> View {
         let rows: Vec<BranchRow> = s
             .rows
             .with(|r| r.iter().filter(|r| r.matches(&q)).cloned().collect());
+        s.branch_refs.with(std::collections::HashMap::clear);
         if rows.is_empty() {
             return view().child(
                 label("No branch matches", 12.0, FAINT)
@@ -900,10 +971,7 @@ fn branch_list(ctx: &Ctx, s: Screen) -> View {
     });
     // A server with no token: one calm line says why no merge request shows.
     let note = dynamic(move || {
-        let host = s.project.with(|p| {
-            p.as_ref()
-                .and_then(|p| p.remote.as_ref().map(|r| r.host.clone()))
-        })?;
+        let host = s.host.get()?;
         off.with(|o| o.contains(&host)).then(|| {
             label(
                 format!("No token for {host}, so no merge requests"),
@@ -917,6 +985,18 @@ fn branch_list(ctx: &Ctx, s: Screen) -> View {
     view()
         .child(scroll().max_h(px(BRANCHES_MAX_H)).child(list))
         .child(note)
+}
+
+fn branch_badge(r: &BranchRow) -> View {
+    r.badge().map_or_else(
+        || {
+            view()
+                .size(px(14.0))
+                .flex_none()
+                .child(badge(Badge::Pipeline(None)))
+        },
+        |b| view().flex_none().child(badge(b)),
+    )
 }
 
 fn branch_row(s: Screen, r: &BranchRow) -> View {
@@ -941,15 +1021,10 @@ fn branch_row(s: Screen, r: &BranchRow) -> View {
     });
     let second = second.or_else(|| r.merged.then(|| "merged".to_owned()));
     let changes = (r.changed > 0).then(|| format!("{} changed", r.changed));
-    let badge_view = r.badge().map_or_else(
-        || {
-            view()
-                .size(px(14.0))
-                .flex_none()
-                .child(badge(Badge::Pipeline(None)))
-        },
-        |b| view().flex_none().child(badge(b)),
-    );
+    let handle = element_ref();
+    s.branch_refs.with(|m| m.insert(key.clone(), handle));
+    let test_id = format!("branch-{}", r.branch.as_deref().unwrap_or("detached"));
+    let badge_view = branch_badge(r);
     let line2 = second.map(|text| {
         view()
             .flex_row()
@@ -962,6 +1037,7 @@ fn branch_row(s: Screen, r: &BranchRow) -> View {
     // A row with one line keeps its count on that line.
     let single_count = line2.is_none().then_some(changes).flatten();
     view()
+        .element_ref(&handle)
         .flex_row()
         .items_start()
         .gap(px(9.0))
@@ -970,14 +1046,17 @@ fn branch_row(s: Screen, r: &BranchRow) -> View {
         .mx(px(6.0))
         .rounded(px(6.0))
         .cursor(Cursor::Pointer)
-        .bg(move || if on() { ca(ACCENT, 0.16) } else { white_a(0.0) })
-        .hover(|st| st.bg(white_a(0.035)))
+        .selected_bg(
+            move || on().then(|| selection(s.pane.get() == Pane::Branches)),
+            white_a(0.035),
+        )
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .on_press(move || {
             pick_row(s, key.clone());
-            s.active.set(0);
+            s.pane.set(Pane::Branches);
         })
+        .test_id(&test_id)
         .child(badge_view.mt(px(1.0)))
         .child(
             view()
@@ -1077,6 +1156,11 @@ fn special_rows(s: Screen) -> View {
 
 fn special_row(s: Screen, item: Item, icon: AnyElement, name: AnyElement, count: String) -> View {
     let on = item.clone();
+    let id = if item == Item::Whole {
+        "item-whole"
+    } else {
+        "item-uncommitted"
+    };
     view()
         .h(px(32.0))
         .flex_row()
@@ -1084,15 +1168,15 @@ fn special_row(s: Screen, item: Item, icon: AnyElement, name: AnyElement, count:
         .gap(px(9.0))
         .px(px(14.0))
         .cursor(Cursor::Pointer)
-        .bg(move || {
-            if s.shown.with(|i| i.as_ref() == Some(&on)) {
-                ca(ACCENT, 0.14)
-            } else {
-                white_a(0.0)
-            }
-        })
-        .hover(|st| st.bg(white_a(0.035)))
+        .selected_bg(
+            move || {
+                (s.shown.with(|i| i.as_ref() == Some(&on)))
+                    .then(|| selection(s.pane.get() == Pane::History))
+            },
+            white_a(0.035),
+        )
         .on_press(move || pick_item(s, item.clone()))
+        .test_id(id)
         .child(icon)
         .child(view().flex_1().min_w(px(0.0)).child(name))
         .child(label(count, 12.0, GREY))
@@ -1175,10 +1259,7 @@ fn history(ctx: &Ctx, s: Screen) -> View {
             });
         }
         let rows = Rc::new(rows);
-        let host = s.project.with(|p| {
-            p.as_ref()
-                .and_then(|p| p.remote.as_ref().map(|r| r.host.clone()))
-        });
+        let host = s.host.get();
         let host = Rc::new(host);
         view().flex_1().min_h(px(0.0)).child(
             virtual_list(rows.len(), move |at| {
@@ -1236,14 +1317,13 @@ fn commit_row(
         .border_b_1()
         .border_color(white_a(0.04))
         .cursor(Cursor::Pointer)
-        .bg(move || {
-            if s.shown.with(|i| i.as_ref() == Some(&on)) {
-                ca(ACCENT, 0.14)
-            } else {
-                white_a(0.0)
-            }
-        })
-        .hover(|st| st.bg(white_a(0.035)))
+        .selected_bg(
+            move || {
+                (s.shown.with(|i| i.as_ref() == Some(&on)))
+                    .then(|| selection(s.pane.get() == Pane::History))
+            },
+            white_a(0.035),
+        )
         .on_press(move || pick_item(s, Item::Commit(sha.clone())))
         // Merges are grey and quiet, so the eye skips them.
         .child(if merge {
@@ -1374,10 +1454,7 @@ fn commit_detail(ctx: &Ctx, s: Screen, sha: &str) -> View {
     let Some(cm) = list.iter().find(|c| c.sha == sha) else {
         return view().h(px(40.0)).border_b_1().border_color(hairline());
     };
-    let host = s.project.with(|p| {
-        p.as_ref()
-            .and_then(|p| p.remote.as_ref().map(|r| r.host.clone()))
-    });
+    let host = s.host.get();
     let body = reflow(&cm.body);
     let totals = match files_of(s) {
         Load::Ready(f) => {
@@ -1569,6 +1646,7 @@ fn file_list(s: Screen) -> View {
                 })
             })
             .estimated_item_size(px(30.0))
+            .element_ref(&s.files_list)
             .flex_1(),
         )
     });
@@ -1593,18 +1671,17 @@ fn file_row(s: Screen, f: &ChangedFile) -> View {
         .border_b_1()
         .border_color(white_a(0.04))
         .cursor(Cursor::Pointer)
-        .bg(move || {
-            if shown_file(s).is_some_and(|f| f.path == on) {
-                ca(ACCENT, 0.14)
-            } else {
-                white_a(0.0)
-            }
-        })
-        .hover(|st| st.bg(white_a(0.035)))
+        .selected_bg(
+            move || {
+                (shown_file(s).is_some_and(|f| f.path == on))
+                    .then(|| selection(s.pane.get() == Pane::Files))
+            },
+            white_a(0.035),
+        )
         .tooltip(tip(f.path.clone()))
         .on_press(move || {
             s.file.set(Some(path.clone()));
-            s.active.set(2);
+            s.pane.set(Pane::Files);
         })
         .child(
             label(letter, 11.0, color)
@@ -1767,6 +1844,7 @@ fn diff_column(ctx: &Ctx, s: Screen) -> View {
         .flex_1()
         .min_w(px(0.0))
         .overflow_hidden()
+        .on_mouse_up(move |_: &MouseEvent| s.pane.set(Pane::Diff))
         .child(
             view()
                 .h(px(40.0))
@@ -1838,6 +1916,12 @@ fn diff_body(ctx: &Ctx, s: Screen, diff: Signal<Load<Diff>>) -> AnyElement {
                     .font_size(Points(12.0))
                     .line_height(Points(18.0))
                     .classes(diff_classes())
+                    .component_ref(&s.diff)
+                    .on_scroll(move |e: &DiffViewEvent| {
+                        if let DiffViewEvent::Scroll(_, _, size) = e {
+                            s.diff_height.set(size.height.0);
+                        }
+                    })
                     .flex_1(),
             ),
         }
@@ -1939,21 +2023,32 @@ fn history_items(s: Screen) -> Vec<Item> {
     out
 }
 
-/// The next position in a list of `len`, from `at`.
-fn step(at: Option<usize>, len: usize, down: bool) -> Option<usize> {
-    if len == 0 {
-        return None;
-    }
-    Some(match at {
-        Some(i) if down => (i + 1).min(len - 1),
-        Some(i) => i.saturating_sub(1),
-        None => 0,
-    })
+/// Scrolls a list's row `at` to the middle, once it has drawn.
+fn scroll_list_to(list: ElementRef, at: usize) {
+    list.scroll_to_index(
+        u32::try_from(at).unwrap_or(u32::MAX),
+        percentage(0.5),
+        Points(0.0),
+        false,
+    );
 }
 
-fn move_in_list(s: Screen, down: bool) {
-    match s.active.get_untracked() {
-        0 => {
+/// Keeps the selected branch row in view, once the list has drawn it.
+fn reveal_branch(s: Screen, key: RowKey) {
+    set_timeout(Duration::from_millis(30), move || {
+        let Some(row) = s.branch_refs.try_with(|m| m.get(&key).copied()).flatten() else {
+            return;
+        };
+        let mut options = RevealOptions::default();
+        options.vertical = ScrollAlignment::Nearest;
+        options.animated = false;
+        row.reveal(options);
+    });
+}
+
+fn move_in_list(s: Screen, pane: Pane, mv: Move) {
+    match pane {
+        Pane::Branches => {
             let q = s.branch_q.get_untracked();
             let keys: Vec<RowKey> = s.rows.with_untracked(|r| {
                 r.iter()
@@ -1965,12 +2060,13 @@ fn move_in_list(s: Screen, down: bool) {
                 c.as_ref()
                     .and_then(|c| keys.iter().position(|k| *k == c.key))
             });
-            if let Some(next) = step(at, keys.len(), down) {
+            if let Some(next) = mv.apply(at, keys.len()) {
                 pick_row(s, keys[next].clone());
+                reveal_branch(s, keys[next].clone());
             }
         }
-        2 => {
-            let Load::Ready(files) = files_of(s) else {
+        Pane::Files => {
+            let Load::Ready(files) = untracked(|| files_of(s)) else {
                 return;
             };
             let picked = s.file_q.with_untracked(|q| visible_files(&files.files, q));
@@ -1978,15 +2074,16 @@ fn move_in_list(s: Screen, down: bool) {
             let at = picked
                 .iter()
                 .position(|&i| Some(&files.files[i].path) == current.as_ref());
-            if let Some(next) = step(at, picked.len(), down) {
+            if let Some(next) = mv.apply(at, picked.len()) {
                 s.file.set(Some(files.files[picked[next]].path.clone()));
+                scroll_list_to(s.files_list, next);
             }
         }
-        _ => {
+        Pane::History => {
             let items = history_items(s);
             let shown = s.shown.get_untracked();
             let at = items.iter().position(|i| Some(i) == shown.as_ref());
-            let Some(next) = step(at, items.len(), down) else {
+            let Some(next) = mv.apply(at, items.len()) else {
                 return;
             };
             let item = items[next].clone();
@@ -1998,12 +2095,7 @@ fn move_in_list(s: Screen, down: bool) {
                     .iter()
                     .position(|&i| all[i].sha == *sha);
                 if let Some(pos) = pos {
-                    s.history_list.scroll_to_index(
-                        u32::try_from(pos).unwrap_or(u32::MAX),
-                        percentage(0.5),
-                        Points(0.0),
-                        false,
-                    );
+                    scroll_list_to(s.history_list, pos);
                 }
             }
             batch(|| {
@@ -2011,7 +2103,29 @@ fn move_in_list(s: Screen, down: bool) {
                 s.file.set(None);
             });
         }
+        Pane::Projects | Pane::Diff => {}
     }
+}
+
+/// Lines an arrow key scrolls the diff by.
+const DIFF_STEP: f32 = 3.0 * 18.0;
+
+fn scroll_diff(s: Screen, mv: Move) {
+    let Some(api) = s.diff.api::<DiffViewApi>() else {
+        return;
+    };
+    let y = api.scroll_offset().y.0;
+    let page = (s.diff_height.get_untracked() - 2.0 * 18.0).max(DIFF_STEP);
+    let to = match mv {
+        Move::Up => y - DIFF_STEP,
+        Move::Down => y + DIFF_STEP,
+        Move::PageUp => y - page,
+        Move::PageDown => y + page,
+        Move::First => 0.0,
+        // The view stops at its end.
+        Move::Last => f32::MAX / 2.0,
+    };
+    api.set_scroll_offset(point(Points(0.0), Points(to.max(0.0))));
 }
 
 /// The project screen's keys.
@@ -2020,33 +2134,18 @@ fn bind_keys(ctx: &Ctx, s: Screen) {
         when: nsh_core::keymap::When::Always,
         ..KeyOptions::default()
     };
-    let not_editing = KeyOptions {
-        when: nsh_core::keymap::When::NotEditing,
-        ..KeyOptions::default()
-    };
-    for (i, keys) in ["mod+1", "mod+2", "mod+3"].into_iter().enumerate() {
+    let filters = [
+        ("mod+1", Pane::Branches),
+        ("mod+2", Pane::History),
+        ("mod+3", Pane::Files),
+    ];
+    for (i, (keys, pane)) in filters.into_iter().enumerate() {
         on_key_with(keys, always, move |_| {
-            s.active.set(i);
+            s.pane.set(pane);
             s.fields[i].focus();
             s.fields[i].select_all();
         });
     }
-    let repeat = KeyOptions {
-        repeat: true,
-        ..always
-    };
-    on_key_with("down", repeat, move |_| move_in_list(s, true));
-    on_key_with("up", repeat, move |_| move_in_list(s, false));
-    on_key_with("escape", not_editing, move |_| {
-        if crate::keys::escape_was_for_a_field() {
-            return;
-        }
-        if s.menu.get_untracked() {
-            s.menu.set(false);
-        } else if s.panel.get_untracked() {
-            s.panel.set(false);
-        }
-    });
     on_key("shift+mod+m", move |_| toggle_panel(s));
     on_key("shift+mod+f", move |_| {
         if let Some(r) = s.current.get_untracked() {
@@ -2096,15 +2195,6 @@ mod tests {
             short_dir("a-very-long-folder-name/x/"),
             "a-very-long-folder-name/x/"
         );
-    }
-
-    #[test]
-    fn arrows_stop_at_the_ends() {
-        assert_eq!(step(None, 3, true), Some(0));
-        assert_eq!(step(Some(2), 3, true), Some(2));
-        assert_eq!(step(Some(0), 3, false), Some(0));
-        assert_eq!(step(Some(1), 3, false), Some(0));
-        assert_eq!(step(None, 0, true), None);
     }
 
     #[test]

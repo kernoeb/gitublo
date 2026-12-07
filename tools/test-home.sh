@@ -20,6 +20,11 @@ repo() {
 repo "$home/code/gitublo-config-fixture"
 repo "$home/RustroverProjects/gitublo-depth-fixture"
 repo "$home/WebstormProjects/gitublo-add-fixture"
+# Enough projects for the list to scroll in a short window.
+for n in 01 02 03 04 05 06 07 08 09 10 11 12 13 14; do
+    repo "$home/code/gitublo-list-$n"
+    rm -f "$home/code/gitublo-list-$n/notes.md"
+done
 mkdir -p "$home/.config/gitublo"
 # One root in the old form, one in the new.
 cat > "$home/.config/gitublo/config.json" <<JSON

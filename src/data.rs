@@ -623,6 +623,19 @@ pub enum Diff {
     Failed(String),
 }
 
+impl PartialEq for Diff {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Diff::Patch(a), Diff::Patch(b)) => a == b,
+            // A big text read again is a new map of the file: drawn again.
+            (Diff::Big(a), Diff::Big(b)) => Arc::ptr_eq(a, b),
+            (Diff::Binary(a), Diff::Binary(b)) => a == b,
+            (Diff::Failed(a), Diff::Failed(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 /// A big file or diff, read a few lines at a time, its lines already counted.
 pub struct Big {
     pub file: BigFile,
@@ -694,13 +707,20 @@ pub fn big_file(path: &Path, what: &str) -> Diff {
 /// Above this size a patch is not split by file: it shows whole, as plain lines.
 const SPLIT_MAX: usize = 64 * 1024 * 1024;
 
-/// Changed files and their patch, split by file.
+/// Changed files and their patch, split by file. Two are equal when their
+/// files and patch are: the parts come from the patch.
 pub struct Files {
     pub files: Vec<ChangedFile>,
     text: Option<Arc<str>>,
     /// What every file shows when the patch could not be split.
     whole: Diff,
     parts: HashMap<String, std::ops::Range<usize>>,
+}
+
+impl PartialEq for Files {
+    fn eq(&self, other: &Self) -> bool {
+        self.files == other.files && self.text == other.text && self.whole == other.whole
+    }
 }
 
 impl Files {
@@ -876,6 +896,12 @@ pub struct Prefs {
     pub diff: DiffPrefs,
     /// Where an issue key opens: `https://acme.atlassian.net/browse/{key}`.
     pub issue_url: Option<String>,
+    /// Profile pictures the project's server does not have are looked up on
+    /// Gravatar.
+    pub gravatar: bool,
+    /// Profile pictures the project's server does not have are looked up on
+    /// GitHub by email. github.com projects always do.
+    pub github_by_email: bool,
 }
 
 impl Default for Prefs {
@@ -894,6 +920,8 @@ impl Default for Prefs {
             folded: Vec::new(),
             diff: DiffPrefs::default(),
             issue_url: None,
+            gravatar: false,
+            github_by_email: false,
         }
     }
 }

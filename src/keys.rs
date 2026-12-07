@@ -8,23 +8,37 @@ use nsh_core::prelude::*;
 
 use crate::Ctx;
 use crate::merge_requests::{of_branch, open_in_browser};
-use crate::style::{BG, DIM, FG, FG2, FIELD, MONO, c, white_a};
+use crate::style::{BG, DIM, FG, FG2, FIELD, c, white_a};
 use crate::widgets::{label, section};
 
 /// Every shortcut, as the help lists them: keys (`|` between two that do
 /// the same), then what they do.
 const HELP: &[(&str, &[(&str, &str)])] = &[
     (
-        "Everywhere",
+        "Search",
         &[
             (
                 "mod+k",
                 "Find a project, branch, merge request, commit or action",
             ),
-            ("alt+mod+1", "Show the projects with changes"),
-            ("alt+mod+2", "Show all projects"),
-            ("mod+r", "Refresh now"),
-            ("mod+/", "Show these shortcuts"),
+            ("up|down", "Move in the results"),
+            ("enter", "Open the result"),
+            ("mod+enter", "Open it on GitLab or GitHub"),
+            ("tab|shift+tab", "Next or previous group"),
+            ("escape", "Close the search"),
+        ],
+    ),
+    (
+        "Navigation",
+        &[
+            ("left|right", "Previous or next pane"),
+            ("up|down", "Move in the pane, or scroll the diff"),
+            ("pageup|pagedown", "Move 10 rows, or a page of the diff"),
+            ("home|end", "First or last row"),
+            ("alt+up|alt+down", "First or last row"),
+            ("enter", "Next pane"),
+            ("escape", "Back one pane, or close the menu"),
+            (LETTERS, "Project whose name starts with them"),
         ],
     ),
     (
@@ -33,39 +47,60 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("mod+1", "Filter branches and merge requests"),
             ("mod+2", "Filter commits"),
             ("mod+3", "Filter files"),
-            ("up|down", "Move in the list you used last"),
             ("shift+mod+m", "Open or close the merge request"),
             ("shift+mod+f", "Show the worktree's folder"),
             ("mod+i", "Open the issue"),
-            (
-                "mod+o",
-                "Open the merge request, or the project, in the browser",
-            ),
+            ("mod+o", "Open the merge request or project online"),
+        ],
+    ),
+    (
+        "Diff",
+        &[
+            ("n|]", "Next change"),
+            ("shift+n|[", "Previous change"),
             ("alt+mod+d", "Diff options"),
-            ("shift+mod+d", "Unified or side by side diff"),
-            ("escape", "Close the menu or the merge request"),
+            ("shift+mod+d", "Unified or side by side"),
         ],
     ),
     (
-        "Adding folders and repositories",
+        "Window",
         &[
-            ("mod+o", "Pick folders or repositories"),
-            ("mod+enter", "Add what is selected"),
-            ("mod+n", "Add more, from the list of watched ones"),
-            ("escape", "Cancel"),
-        ],
-    ),
-    (
-        "Search",
-        &[
-            ("up|down", "Move the selection"),
-            ("enter", "Open the result"),
-            ("mod+enter", "Open it on GitLab or GitHub"),
-            ("tab|shift+tab", "Next or previous group"),
-            ("escape", "Close the search"),
+            ("alt+mod+1", "Show the projects with changes"),
+            ("alt+mod+2", "Show all projects"),
+            ("mod+r", "Refresh now"),
+            ("mod+/", "Show these shortcuts"),
+            ("mod+n", "Add folders, from the watched ones"),
+            ("mod+o", "Pick folders, in the add sheet"),
+            ("mod+enter", "Add what is selected, in the add sheet"),
         ],
     ),
 ];
+
+/// The keys of the type-ahead in the project list, as the help names them.
+const LETTERS: &str = "letters";
+
+/// How many groups of `HELP` go in the left column.
+const LEFT_GROUPS: usize = 2;
+
+/// The keys of a shortcut's label, one per cap: "⇧⌘M" gives ⇧, ⌘ and M,
+/// "Ctrl+Shift+M" gives Ctrl, Shift and M.
+fn key_parts(label: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut rest = label;
+    while let Some(c) = rest.chars().next().filter(|c| "⌃⌥⇧⌘".contains(*c)) {
+        parts.push(c.to_string());
+        rest = &rest[c.len_utf8()..];
+    }
+    match rest.rsplit_once('+') {
+        Some((mods, key)) if !key.is_empty() && !mods.is_empty() => {
+            parts.extend(mods.split('+').map(str::to_owned));
+            parts.push(key.to_owned());
+        }
+        _ if !rest.is_empty() => parts.push(rest.to_owned()),
+        _ => {}
+    }
+    parts
+}
 
 /// The menu bar: the platform's usual menus, and the app's few commands.
 pub fn menu(ctx: &Ctx) {
@@ -209,37 +244,38 @@ pub fn help_overlay(ctx: &Ctx) -> AnyElement {
                 },
                 move |_| help.set(false),
             );
-            let groups: Vec<View> = HELP
-                .iter()
-                .map(|(title, keys)| {
+            let group =
+                |(title, keys): &(&'static str, &'static [(&'static str, &'static str)])| {
                     view()
-                        .gap(px(6.0))
-                        .child(section(*title).pb(px(2.0)))
+                        .gap(px(2.0))
+                        .child(section(*title).pb(px(4.0)))
                         .child(
                             keys.iter()
                                 .map(|(keys, what)| {
                                     view()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(14.0))
-                                        .child(
-                                            text(
-                                                keys.split('|')
-                                                    .map(key_label)
-                                                    .collect::<Vec<_>>()
-                                                    .join(" or "),
-                                            )
-                                            .font_family(MONO)
-                                            .text_size(px(12.0))
-                                            .text_color(c(FG))
-                                            .w(px(150.0)),
-                                        )
-                                        .child(label(*what, 13.0, FG2))
+                                        .gap(px(12.0))
+                                        .min_h(px(26.0))
+                                        .child(label(*what, 13.0, FG2).flex_1().min_w(px(0.0)))
+                                        .child(shortcut_caps(keys))
                                 })
                                 .collect::<Vec<_>>(),
                         )
-                })
-                .collect();
+                };
+            let column =
+                |groups: &'static [(&'static str, &'static [(&'static str, &'static str)])]| {
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(18.0))
+                        .child(groups.iter().map(group).collect::<Vec<_>>())
+                };
+            let groups = view()
+                .flex_row()
+                .gap(px(40.0))
+                .child(column(&HELP[..LEFT_GROUPS]))
+                .child(column(&HELP[LEFT_GROUPS..]));
             view()
                 .absolute()
                 .top(px(0.0))
@@ -252,7 +288,7 @@ pub fn help_overlay(ctx: &Ctx) -> AnyElement {
                 .on_press(move || help.set(false))
                 .child(
                     view()
-                        .w(px(560.0))
+                        .w(px(900.0))
                         .p(px(22.0))
                         .gap(px(18.0))
                         .rounded(px(12.0))
@@ -265,4 +301,54 @@ pub fn help_overlay(ctx: &Ctx) -> AnyElement {
                 )
         })
     })
+}
+
+/// A shortcut as key caps, one per key, "or" between two shortcuts.
+fn shortcut_caps(keys: &str) -> View {
+    let mut row = view().flex_row().flex_none().items_center().gap(px(3.0));
+    if keys == LETTERS {
+        return row
+            .child(big_cap("A"))
+            .child(label("to", 12.0, DIM).px(px(3.0)))
+            .child(big_cap("Z"));
+    }
+    for (i, one) in keys.split('|').enumerate() {
+        if i > 0 {
+            row = row.child(label("or", 12.0, DIM).px(px(4.0)));
+        }
+        for part in key_parts(&key_label(one)) {
+            row = row.child(big_cap(part));
+        }
+    }
+    row
+}
+
+/// One key of the shortcut list: a cap with a hairline, its glyph readable.
+fn big_cap(glyph: impl Into<SharedString>) -> View {
+    view()
+        .h(px(20.0))
+        .min_w(px(20.0))
+        .px(px(5.0))
+        .items_center()
+        .justify_center()
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(white_a(0.13))
+        .bg(white_a(0.07))
+        .child(label(glyph, 12.5, FG).line_height(px(16.0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_cap_per_key() {
+        assert_eq!(key_parts("⇧⌘M"), ["⇧", "⌘", "M"]);
+        assert_eq!(key_parts("⌘K"), ["⌘", "K"]);
+        assert_eq!(key_parts("↑"), ["↑"]);
+        assert_eq!(key_parts("Ctrl+Shift+M"), ["Ctrl", "Shift", "M"]);
+        assert_eq!(key_parts("PgUp"), ["PgUp"]);
+        assert_eq!(key_parts("+"), ["+"]);
+    }
 }

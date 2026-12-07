@@ -150,3 +150,74 @@ test("the add sheet adds a suggested folder", async () => {
   await app.press("id:watched-done");
   await app.waitFor("gitublo-add-fixture", { timeout: 15000 });
 });
+
+const background = (app: App, selector: string) => app.viewStyle(selector)?.backgroundColor;
+
+// The selected row of the pane the keyboard is in has the accent; the
+// others keep a grey one. Left, right, Enter and Escape move between panes.
+test("the arrow keys move between the panes", async () => {
+  const app = await open(".", { width: 1440, height: 900, platform: "macos" });
+  if (firstRun(app.texts())) return;
+  await app.waitUntil(() => loaded(app.texts()), { timeout: 30000 });
+  const name = ["gitublo-config-fixture", "shop-frontend"].find((n) => app.texts().includes(n));
+  if (!name) return;
+  const project = `id:project-${name}`;
+  await app.press(project);
+  await app.waitFor("id:item-uncommitted");
+  await app.waitFor("id:branch-main");
+  const focused = background(app, project);
+  const quiet = background(app, "id:branch-main");
+  expect(focused).toBeDefined();
+  expect(quiet).toBeDefined();
+  expect(focused).not.toBe(quiet);
+
+  await app.keyboard.press("right");
+  expect(background(app, project)).toBe(quiet);
+  expect(background(app, "id:branch-main")).toBe(focused);
+
+  await app.keyboard.press("enter");
+  expect(background(app, "id:branch-main")).toBe(quiet);
+  expect(background(app, "id:item-uncommitted")).toBe(focused);
+
+  await app.keyboard.press("escape");
+  expect(background(app, "id:branch-main")).toBe(focused);
+  await app.keyboard.press("left");
+  expect(background(app, project)).toBe(focused);
+  // The arrows of the project list open the next project at once (the
+  // previous one, when this one is the last).
+  await app.keyboard.press("down");
+  if (background(app, project) === focused) await app.keyboard.press("up");
+  await app.waitUntil(() => background(app, project) === undefined, { timeout: 5000 });
+});
+
+// The test home has 16 projects: in a short window the list scrolls.
+test("a project opened with the palette scrolls into the middle of the list", async () => {
+  const app = await open(".", { width: 1200, height: 520, platform: "macos" });
+  if (firstRun(app.texts())) return;
+  await app.waitUntil(() => loaded(app.texts()), { timeout: 30000 });
+  await app.press("id:tab-all");
+  await app.waitFor("Local only");
+  if (!app.shows("id:project-gitublo-list-01")) {
+    await app.press("id:tab-changed");
+    return;
+  }
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:palette-input");
+  await app.type("id:palette-input", "gitublo-list-08");
+  await app.waitUntil(() => app.texts().includes("Branches and worktrees") || app.texts().includes("Projects"), {
+    timeout: 5000,
+  });
+  await app.keyboard.press("enter");
+  await app.waitFor("History");
+  await app.wait(300);
+  const list = app.layout("id:project-list");
+  const row = app.layout("id:project-gitublo-list-08");
+  expect(list).not.toBeNull();
+  expect(row).not.toBeNull();
+  if (list && row) {
+    expect(row.clipped).toBe(false);
+    const middle = list.y + list.height / 2;
+    expect(Math.abs(row.y + row.height / 2 - middle)).toBeLessThan(40);
+  }
+  await app.press("id:tab-changed");
+});

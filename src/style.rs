@@ -50,6 +50,16 @@ pub fn hairline() -> AdaptiveColor {
     white_a(0.07)
 }
 
+/// The background of a selected row: the accent in the pane the keyboard
+/// is in, a quiet grey in the others, as in Finder.
+pub fn selection(focused: bool) -> AdaptiveColor {
+    if focused {
+        ca(ACCENT, 0.16)
+    } else {
+        white_a(0.08)
+    }
+}
+
 /// The soft colour of a conventional-commit type word.
 pub fn tag_color(kind: &str) -> u32 {
     match kind {

@@ -21,7 +21,10 @@ mod status;
 mod token;
 mod watch;
 
-pub use avatar::{Avatars, Known, resample};
+pub use avatar::{
+    Avatars, Known, Lookups, Source, find_picture, is_assistant, resample, source_url, sources,
+    sources_for,
+};
 pub use bigfile::{BigFile, MAX_LINE_BYTES};
 pub use commits::{Conventional, co_author_entries, co_authors, commits, parse_conventional};
 pub use diff::{
@@ -36,7 +39,8 @@ pub use forge::{
 pub use http::{Http, api_url};
 pub use model::*;
 pub use project::{
-    ACTIVITY_DAYS, load_project, load_project_with, local_day, local_hour_minute, scan,
+    ACTIVITY_DAYS, display_name, folder_name, load_project, load_project_with, local_day,
+    local_hour_minute, scan,
 };
 pub use recent::last_change;
 pub use remote::{Hosts, parse_remote, parse_remote_with};

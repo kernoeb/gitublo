@@ -119,6 +119,11 @@ impl Sheets {
             .with(|s| matches!(s.last(), Some(Sheet::Add | Sheet::Recent)))
     }
 
+    /// A sheet covers the window.
+    pub fn any(self) -> bool {
+        self.stack.with_untracked(|s| !s.is_empty())
+    }
+
     pub fn open(self, sheet: Sheet) {
         if sheet == Sheet::Add {
             self.reset();
