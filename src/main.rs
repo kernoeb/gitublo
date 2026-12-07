@@ -18,7 +18,7 @@ fn main() -> impl std::process::Termination {
             title: "Gitublo".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: "io.github.kernoeb.gitublo".to_owned(),
-            size: (1600, 1000),
+            size: (1720, 1040),
             appearance: nsh_core::element::Appearance::Dark,
             ..Default::default()
         },

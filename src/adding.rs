@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use nsh_core::prelude::*;
 
 use crate::Ctx;
-use crate::dashboard;
 use crate::data::{self, ScanOptions};
 
 /// What a dropped folder is to Gitublo.
@@ -102,7 +101,7 @@ pub fn dropped(ctx: &Ctx, uris: &[String]) {
         }
         add_roots(&ctx, roots);
         if let Some(id) = show {
-            dashboard::show_project(&ctx, &id);
+            ctx.open.set(Some(id.clone()));
         }
         if !fresh.is_empty() {
             load_new(&ctx, fresh, options).await;
@@ -178,7 +177,7 @@ async fn load_new(ctx: &Ctx, paths: Vec<PathBuf>, options: ScanOptions) {
         }
     }
     if let Some(id) = last {
-        dashboard::show_project(ctx, &id);
+        ctx.open.set(Some(id.clone()));
     }
 }
 
@@ -200,7 +199,7 @@ pub fn removable(ctx: &Ctx, path: &Path) -> bool {
     })
 }
 
-/// Takes an added project off the dashboard and out of the config file.
+/// Takes an added project off the list and out of the config file.
 pub fn remove(ctx: &Ctx, id: &str) {
     let Some(p) = ctx.project(id) else { return };
     ctx.edit_prefs(|prefs| prefs.remove_project(&p.path, id));
@@ -209,9 +208,6 @@ pub fn remove(ctx: &Ctx, id: &str) {
     }
     batch(|| {
         ctx.projects.update(|ps| ps.retain(|x| x.id != id));
-        if ctx.selected.with_untracked(|s| s.as_deref() == Some(id)) {
-            ctx.selected.set(None);
-        }
         if ctx.open.with_untracked(|o| o.as_deref() == Some(id)) {
             ctx.open.set(None);
         }

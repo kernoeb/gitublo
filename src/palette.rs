@@ -118,14 +118,6 @@ fn palette(ctx: &Ctx) -> View {
             body
         })
     };
-    // On the dashboard the table behind follows the query. Closing the
-    // palette, by Escape or by opening a result, gives the table back whole.
-    let matches = ctx.matches;
-    cleanup(move || matches.set(None));
-    effect(move || {
-        let found = results.with(|r| r.0.projects.clone());
-        untracked(|| matches.set(found.map(Rc::new)));
-    });
     let input_row = input_row(field, query, expanded, selected);
     view()
         .absolute()
@@ -333,15 +325,11 @@ fn act(ctx: &Ctx, row: &Row, alt: bool, expanded: Signal<Option<Group>>) {
             crate::merge_requests::open_in_browser(url.clone());
         }
         Target::MergeRequest {
-            project,
-            branch,
-            number,
-            ..
+            project, branch, ..
         } => ctx.go(
             project,
             Some(Focus::MergeRequest {
                 branch: branch.clone(),
-                number: *number,
             }),
         ),
         Target::Commit { project, sha } => ctx.go(project, Some(Focus::Commit(sha.clone()))),
@@ -354,21 +342,12 @@ fn run(ctx: &Ctx, action: &Action) {
     match action {
         Action::Refresh => ctx.refresh_all(),
         Action::ChangeFolders => crate::first_run::choose_folders(ctx),
-        Action::View(f) => {
-            ctx.open.set(None);
-            ctx.filter.set(f.clone());
-        }
+        Action::ShowAll(all) => crate::sidebar::set_show_all(ctx, *all),
         Action::Shortcuts => ctx.help.set(true),
         Action::SplitOrUnified => {
-            if let Some(s) = screen {
-                s.layout.update(|l| *l = 1 - *l);
-            }
+            ctx.edit_prefs(|p| p.diff.side_by_side = !p.diff.side_by_side);
         }
-        Action::Highlight(n) => {
-            if let Some(s) = screen {
-                s.inline.set(*n);
-            }
-        }
+        Action::Highlight(n) => ctx.edit_prefs(|p| p.diff.highlight = *n),
         Action::MergeRequestPanel => {
             if let Some(s) = screen {
                 s.toggle_mr_panel();

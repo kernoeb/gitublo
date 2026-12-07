@@ -66,6 +66,12 @@ fn commits_parse_conventional_and_co_authors() {
     assert_eq!(c.scope.as_deref(), Some("ui"));
     assert_eq!(c.subject, "add the panel");
     assert_eq!(c.authors, vec!["Ann Author", "Claude Opus", "Bea Two"]);
+    assert_eq!(
+        c.emails,
+        vec!["ann@example.org", "noreply@anthropic.com", "bea@x.org"]
+    );
+    assert!(c.body.starts_with("Longer body."));
+    assert!(c.body.ends_with("Bea Two <bea@x.org>"));
     assert_eq!(c.short_sha.len(), 7);
     assert!(c.time > 0);
     assert_eq!(commits(&repo, Some("main"), 1).unwrap().len(), 1);
@@ -361,4 +367,77 @@ fn watcher_with_many_repos_reports_the_right_one() {
     // A file next to the repositories belongs to none of them.
     fs::write(t.path().join("group0/loose.txt"), "x").unwrap();
     assert!(rx.recv_timeout(Duration::from_millis(600)).is_err());
+}
+
+#[test]
+fn commit_files_and_the_whole_branch() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(&t.path().join("shop"));
+    commit(&repo, "src/cart.ts", "a\nb\n", "feat(cart): add the cart");
+    commit(&repo, "old.ts", "one\ntwo\nthree\n", "chore: helper");
+    git(&repo, &["checkout", "-q", "-b", "feat/search"]);
+    commit(
+        &repo,
+        "src/search.ts",
+        "x\n",
+        "feat(search): suggest products",
+    );
+    fs::write(repo.join("src/cart.ts"), "a\nc\nd\n").unwrap();
+    git(&repo, &["mv", "old.ts", "new.ts"]);
+    git(&repo, &["commit", "-q", "-am", "fix(cart): new totals"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    assert!(commits(&repo, None, 5).unwrap().iter().all(|c| !c.is_merge));
+
+    let files = commit_files(&repo, &head).unwrap();
+    let got: Vec<(&str, FileStatus, u32, u32)> = files
+        .iter()
+        .map(|f| (f.path.as_str(), f.status, f.added, f.deleted))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("new.ts", FileStatus::Renamed, 0, 0),
+            ("src/cart.ts", FileStatus::Modified, 2, 1)
+        ]
+    );
+    // The first commit of a repository has no parent.
+    let first = git(&repo, &["rev-list", "--max-parents=0", "HEAD"]);
+    let root = commit_files(&repo, first.trim()).unwrap();
+    assert_eq!(root[0].status, FileStatus::Added);
+
+    let base = branch_base(&repo, "refs/heads/feat/search")
+        .unwrap()
+        .unwrap();
+    assert_eq!(base.name, "main");
+    assert_eq!(base.commits, 2);
+    let files = range_files(&repo, &base.base, &base.tip).unwrap();
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["new.ts", "src/cart.ts", "src/search.ts"]);
+    let patch = range_diff(&repo, &base.base, &base.tip).unwrap();
+    let parts: Vec<String> = split_patch(&patch).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(parts, ["new.ts", "src/cart.ts", "src/search.ts"]);
+    assert_eq!(
+        branch_ref(&repo, "feat/search").as_deref(),
+        Some("refs/heads/feat/search")
+    );
+    assert_eq!(branch_ref(&repo, "feat/none"), None);
+    // A merge commit is marked, and only it.
+    git(&repo, &["checkout", "-q", "main"]);
+    git(
+        &repo,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "Merge branch 'feat/search'",
+            "feat/search",
+        ],
+    );
+    let list = commits(&repo, None, 3).unwrap();
+    assert!(list[0].is_merge);
+    assert!(!list[1].is_merge);
+    git(&repo, &["checkout", "-q", "feat/search"]);
+    // On the default branch there is no "whole branch".
+    assert_eq!(branch_base(&repo, "refs/heads/main").unwrap(), None);
 }

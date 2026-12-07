@@ -105,6 +105,29 @@ impl Api for Http {
         response.body_mut().read_to_vec().map_err(failed)
     }
 
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, ForgeError> {
+        if !url.starts_with("https://") {
+            return Err(ForgeError::Failed("not HTTPS".into()));
+        }
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let failed = |e: ureq::Error| match e {
+            ureq::Error::Timeout(_) => ForgeError::Timeout,
+            e => ForgeError::Failed(e.to_string()),
+        };
+        let mut response = self.agent.get(url).call().map_err(failed)?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(ForgeError::Failed(format!("HTTP {status}")));
+        }
+        // A picture is small: anything bigger is not one.
+        response
+            .body_mut()
+            .with_config()
+            .limit(2 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(failed)
+    }
+
     fn calls(&self) -> usize {
         self.calls.load(Ordering::Relaxed)
     }

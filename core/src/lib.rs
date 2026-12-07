@@ -3,6 +3,7 @@
 //! Git commands run with `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0`, so even
 //! `git status` never refreshes the index or takes a lock.
 
+mod avatar;
 mod bigfile;
 mod commits;
 mod diff;
@@ -19,15 +20,23 @@ mod status;
 mod token;
 mod watch;
 
+pub use avatar::{Avatars, Known, resample};
 pub use bigfile::{BigFile, MAX_LINE_BYTES};
-pub use commits::{Conventional, co_authors, commits, parse_conventional};
-pub use diff::{commit_diff, working_diff};
+pub use commits::{Conventional, co_author_entries, co_authors, commits, parse_conventional};
+pub use diff::{
+    branch_base, branch_ref, commit_diff, commit_files, range_diff, range_files, split_patch,
+    working_diff,
+};
 pub use discover::{discover, repository_of};
 pub use error::Error;
-pub use forge::{Api, Fixture, ForgeError, merge_requests};
+pub use forge::{
+    Api, Fixture, ForgeError, github_avatars, gitlab_avatar, merge_requests, pipeline, visibility,
+};
 pub use http::{Http, api_url};
 pub use model::*;
-pub use project::{ACTIVITY_DAYS, load_project, load_project_with, local_day, scan};
+pub use project::{
+    ACTIVITY_DAYS, load_project, load_project_with, local_day, local_hour_minute, scan,
+};
 pub use remote::{Hosts, parse_remote, parse_remote_with};
 pub use status::changed_files;
 pub use token::{KEYCHAIN_SERVICE, Secrets, System, Token, TokenSource, Tokens};

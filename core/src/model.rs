@@ -23,6 +23,9 @@ pub struct Project {
     pub commits_since_tag: u32,
     /// "gitlab.example.com/acme/shop" style, from the origin remote.
     pub remote: Option<Remote>,
+    /// The default branch's short name, "main": origin's HEAD, else main or master.
+    #[serde(default)]
+    pub default_branch: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -33,6 +36,9 @@ pub struct ChangeSummary {
     pub untracked: u32,
     /// Modification time of the oldest changed file, Unix seconds.
     pub oldest_change: Option<i64>,
+    /// Modification time of the newest changed file, Unix seconds.
+    #[serde(default)]
+    pub newest_change: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -65,8 +71,17 @@ pub struct Commit {
     pub subject: String,
     /// Author first, then Co-Authored-By names.
     pub authors: Vec<String>,
+    /// The email of each of `authors`, in the same order; empty when unknown.
+    #[serde(default)]
+    pub emails: Vec<String>,
     /// Unix seconds.
     pub time: i64,
+    /// The message after the subject line, trailers included.
+    #[serde(default)]
+    pub body: String,
+    /// It has two parents or more: a merge, which the history shows quietly.
+    #[serde(default)]
+    pub is_merge: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -124,6 +139,14 @@ pub struct MergeRequest {
     /// Read only for the merge requests of local branches. None when there is
     /// no pipeline, or it was not read.
     pub pipeline: Option<PipelineStatus>,
+    /// The id of that pipeline on GitLab. None on GitHub, which has checks.
+    #[serde(default)]
+    pub pipeline_id: Option<u64>,
+    #[serde(default)]
+    pub pipeline_url: Option<String>,
+    /// The commit at the tip of the source branch, when the server gave it.
+    #[serde(default)]
+    pub sha: Option<String>,
     /// Unix seconds.
     pub updated_at: i64,
 }
@@ -171,4 +194,52 @@ pub enum PipelineStatus {
     Canceled,
     Skipped,
     Manual,
+}
+
+/// Who can see a repository on its server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Visibility {
+    Private,
+    Internal,
+    Public,
+}
+
+/// One job of a pipeline (GitLab), or one check run (GitHub).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Job {
+    pub id: u64,
+    pub name: String,
+    /// GitLab's stage. Check runs have none and all go in "checks".
+    pub stage: String,
+    /// None for a job that waits: created, pending, manual, scheduled.
+    pub status: Option<PipelineStatus>,
+    /// Seconds, once it has started.
+    pub duration: Option<u64>,
+    pub url: String,
+}
+
+/// A pipeline with its jobs, read when the merge request panel opens.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Pipeline {
+    /// GitLab's pipeline id. None for GitHub checks.
+    pub id: Option<u64>,
+    pub status: Option<PipelineStatus>,
+    pub url: String,
+    /// Seconds it ran, or has run so far.
+    pub duration: Option<u64>,
+    /// Stage names in the order they run.
+    pub stages: Vec<String>,
+    pub jobs: Vec<Job>,
+}
+
+/// Where a branch left the default branch, and how far it went since.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchBase {
+    /// The default branch's short name: "main".
+    pub name: String,
+    /// The merge base of the branch and the default branch.
+    pub base: String,
+    pub tip: String,
+    /// Commits on the branch since the merge base.
+    pub commits: u32,
 }

@@ -127,6 +127,7 @@ pub fn load_project_with(path: &Path, hosts: &Hosts) -> Result<Project, Error> {
             latest_tag,
             commits_since_tag,
             remote,
+            default_branch: default_short,
             worktrees,
         })
     })
@@ -353,6 +354,17 @@ pub fn local_day(time: i64) -> i64 {
         .single()
         .map_or(0, |d| i64::from(d.offset().local_minus_utc()));
     time.saturating_add(offset).div_euclid(86_400)
+}
+
+/// The local hour and minute of Unix time `time`.
+#[must_use]
+pub fn local_hour_minute(time: i64) -> (i64, i64) {
+    let offset = Local
+        .timestamp_opt(time, 0)
+        .single()
+        .map_or(0, |d| i64::from(d.offset().local_minus_utc()));
+    let minutes = time.saturating_add(offset).rem_euclid(86_400) / 60;
+    (minutes / 60, minutes % 60)
 }
 
 fn local_midnight(day: NaiveDate) -> i64 {

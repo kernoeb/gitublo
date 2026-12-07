@@ -1,35 +1,38 @@
-//! Gitublo's UI: the dashboard of every repository and the project screen.
+//! Gitublo's UI: the project list on the left, the open project on the right.
 
 mod adding;
-mod dashboard;
 pub mod data;
+mod diff_menu;
 mod first_run;
 mod forge;
 mod icons;
+mod issue;
 mod keys;
 mod merge_requests;
+mod mr_panel;
 mod palette;
 mod project;
 mod search;
+mod sidebar;
 mod style;
 mod widgets;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use gitublo_core::Project;
+use gitublo_core::{Pipeline, Project, Remote, Visibility};
 use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 
 use crate::data::{CacheStore, Event, Loader, MergeRequests, Prefs};
-use crate::style::{ACCENT, BG, FG, FG2, FIELD, c, ca, now, white_a};
-use crate::widgets::label;
+use crate::style::{ACCENT, BG, DIM, FG, FG2, FIELD, c, ca, now, white_a};
+use crate::widgets::{Pictures, label, picture_key};
 
 /// The app's UI set (`nsh.json` `"rust"`): what a TSX entry may import from
 /// `gitublo/native`.
@@ -70,22 +73,25 @@ pub(crate) struct Ctx {
     pub reloads: Signal<HashMap<String, u64>>,
     /// Moves every 30 seconds, so "2 min ago" texts stay true.
     pub tick: Signal<u64>,
-    // The dashboard's filters live here so they survive opening a project.
-    pub filter: Signal<dashboard::Filter>,
-    /// The projects the palette's query matches: the dashboard shows only
-    /// these while it is open. None: no query.
-    pub matches: Signal<Option<Rc<Vec<String>>>>,
-    pub sort: Signal<usize>,
     /// Open merge requests by project id. Empty for hosts without a token.
     pub mrs: Signal<MergeRequests>,
+    /// Hosts with no token: their merge requests are unknown.
+    pub forge_off: Signal<Vec<String>>,
     forge: Sender<forge::Request>,
+    ask: Sender<forge::Ask>,
+    /// Who can see each project on its server, by id.
+    pub visibility: Signal<HashMap<String, Visibility>>,
+    pub pictures: Pictures,
+    asked_pictures: Rc<RefCell<HashSet<String>>>,
+    /// Open projects whose merge requests were read with every pipeline.
+    read_open: Rc<RefCell<HashSet<String>>>,
+    /// Pipelines with their jobs, by project id and merge request number.
+    pub pipelines: Signal<Pipelines>,
     /// The current scan's cache, which keeps the merge requests too.
     store: Rc<RefCell<Option<Arc<CacheStore>>>>,
-    /// What the project about to open shows first: a card of "Needs attention"
-    /// opens the merge request it is about.
+    /// What the project about to open shows first: a result of the palette
+    /// opens the merge request or the commit it is about.
     pub focus: Rc<RefCell<Option<Focus>>>,
-    /// The project selected with the arrow keys in the dashboard, by id.
-    pub selected: Signal<Option<String>>,
     /// The list of shortcuts shows.
     pub help: Signal<bool>,
     /// The running loader, told of the projects the user adds or removes.
@@ -95,8 +101,6 @@ pub(crate) struct Ctx {
     notices: Rc<Cell<u64>>,
     /// Files are dragged over the window.
     pub dragging: Signal<bool>,
-    /// A project to select and scroll to once the dashboard shows it.
-    pub reveal: Signal<Option<String>>,
     /// The command palette shows.
     pub palette: Signal<bool>,
     /// The recent commits of every project, which the palette searches.
@@ -106,10 +110,13 @@ pub(crate) struct Ctx {
     pub screen: Rc<RefCell<Option<project::Controls>>>,
 }
 
+/// Pipelines read for the merge request panel, by project id and number.
+pub(crate) type Pipelines = HashMap<(String, u64), Result<Option<Pipeline>, String>>;
+
 /// What the project about to open shows first.
 #[derive(Clone)]
 pub(crate) enum Focus {
-    MergeRequest { branch: String, number: u64 },
+    MergeRequest { branch: String },
     Worktree(PathBuf),
     Commit(String),
 }
@@ -119,7 +126,104 @@ impl Ctx {
     pub fn edit_prefs(&self, f: impl FnOnce(&mut Prefs)) {
         self.prefs.update(f);
         self.prefs.with_untracked(data::save_prefs);
-        dashboard::leave_empty_hidden(self);
+    }
+
+    /// The forge target of a project. The open project also gets the
+    /// pipeline of every open merge request, for its list of branches.
+    fn target(&self, p: &Project) -> Option<forge::Target> {
+        let target = forge::Target::of(p)?;
+        if self
+            .open
+            .with_untracked(|o| o.as_deref() != Some(p.id.as_str()))
+        {
+            return Some(target);
+        }
+        let branches: Vec<String> = self.mrs.with_untracked(|m| {
+            m.get(&p.id)
+                .map(|l| {
+                    l.iter()
+                        .filter(|m| !m.from_fork)
+                        .map(|m| m.source_branch.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        Some(target.with_branches(branches))
+    }
+
+    /// Asks for the merge requests of one project, with their pipelines.
+    pub fn refresh_project(&self, p: &Project) {
+        if let Some(target) = self.target(p)
+            && let Some(store) = self.store.borrow().clone()
+        {
+            let _ = self.forge.send(forge::Request::One(target, store));
+        }
+    }
+
+    /// Reads the open project's merge requests at once, each with its
+    /// pipeline, once per opening: the list of its branches shows them.
+    fn read_open_project(&self) {
+        let Some(id) = self.open.get_untracked() else {
+            return;
+        };
+        if !self.read_open.borrow_mut().insert(id.clone()) {
+            return;
+        }
+        if let Some(p) = self.project(&id)
+            && let Some(target) = self.target(&p)
+            && let Some(store) = self.store.borrow().clone()
+        {
+            let _ = self.forge.send(forge::Request::Now(target, store));
+        }
+    }
+
+    /// Asks who can see the project; the answer is cached for a day.
+    pub fn ask_visibility(&self, p: &Project) {
+        if let Some(remote) = p.remote.clone() {
+            let _ = self.ask.send(forge::Ask::Visibility {
+                id: p.id.clone(),
+                remote,
+            });
+        }
+    }
+
+    /// Asks for the pipeline of a merge request, with its jobs.
+    pub fn ask_pipeline(&self, id: &str, remote: Remote, mr: gitublo_core::MergeRequest) {
+        let _ = self.ask.send(forge::Ask::Pipeline {
+            id: id.to_owned(),
+            remote,
+            mr: Box::new(mr),
+        });
+    }
+
+    /// Asks for the profile pictures of these people, once per run each.
+    pub fn ask_pictures(&self, remote: &Remote, emails: &[String], tip: Option<String>) {
+        let mut asked = self.asked_pictures.borrow_mut();
+        let fresh: Vec<String> = emails
+            .iter()
+            .filter(|e| !e.is_empty())
+            .filter(|e| asked.insert(picture_key(&remote.host, e)))
+            .cloned()
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        // Drawn at 18 points at most: as many pixels as the screen has there.
+        let size = (18.0 * pixel_ratio()).ceil();
+        let size = if size.is_finite() && size > 0.0 && size < 512.0 {
+            // A whole number of pixels below 512: the cast is exact.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let s = size as u32;
+            s
+        } else {
+            36
+        };
+        let _ = self.ask.send(forge::Ask::Avatars {
+            remote: remote.clone(),
+            emails: fresh,
+            tip,
+            size,
+        });
     }
 
     pub fn project(&self, id: &str) -> Option<Project> {
@@ -139,7 +243,7 @@ impl Ctx {
             self.projects.with_untracked(|ps| {
                 ps.iter()
                     .filter(|p| !pr.is_hidden(&p.id))
-                    .filter_map(forge::Target::of)
+                    .filter_map(|p| self.target(p))
                     .collect()
             })
         });
@@ -185,17 +289,12 @@ impl Ctx {
             .send(search::IndexJob::Load(p.id.clone(), p.path.clone()));
     }
 
-    pub fn selected_id(&self) -> Option<String> {
-        self.selected.get_untracked()
-    }
-
     /// Searches `roots` from now on, and keeps them in the config file.
     pub fn set_roots(&self, roots: Vec<PathBuf>) {
         let mut roots = roots;
         roots.sort();
         roots.dedup();
         self.edit_prefs(|p| p.roots.clone_from(&roots));
-        self.filter.set(dashboard::Filter::All);
         // The effect in `App` starts the scan.
         self.roots.set(roots);
     }
@@ -232,6 +331,7 @@ impl Ctx {
             self.projects.set(list);
             self.mrs.set(mrs);
         });
+        self.open_last();
         let options = self.prefs.with_untracked(data::ScanOptions::of);
         let (mut rx, mailbox) = data::start(roots, extra, options, store);
         *self.loader.borrow_mut() = Some(mailbox);
@@ -247,6 +347,7 @@ impl Ctx {
                     events.push(e);
                 }
                 apply(&ctx, events, started);
+                ctx.open_last();
                 let name = ctx.start_on.borrow().clone();
                 if let Some(name) = name {
                     let found = ctx.projects.with_untracked(|ps| {
@@ -262,11 +363,24 @@ impl Ctx {
             }
         });
     }
+
+    /// Opens the project the user looked at last, once it is in the list.
+    fn open_last(&self) {
+        if self.open.with_untracked(Option::is_some) || self.start_on.borrow().is_some() {
+            return;
+        }
+        if let Some(id) = data::load_last_project().filter(|id| self.project(id).is_some()) {
+            self.open.set(Some(id));
+        }
+    }
 }
 
 const NOTICE_FOR: Duration = Duration::from_secs(4);
+/// Where the window buttons start; the project list lines up with them.
+pub(crate) const CONTROLS_X: f32 = 18.0;
+const CONTROLS_Y: f32 = 15.0;
 
-/// The root: the dashboard, or a project once one is open.
+/// The root: the project list, and the open project at its right.
 #[component]
 pub fn App() -> impl IntoElement {
     if let Ok(tokens) = nsh_base::tokens_of(Some(include_str!("theme.json"))) {
@@ -280,7 +394,11 @@ pub fn App() -> impl IntoElement {
         Ok("project") => Some(std::env::var("GITUBLO_PROJECT").unwrap_or_default()),
         _ => None,
     };
-    let (forge_tx, mut forge_rx) = forge::start();
+    let (forge_tx, mut forge_rx, ask, mut detail_rx) = forge::start();
+    let visibility = forge::load_visibilities()
+        .into_iter()
+        .map(|(id, (v, _))| (id, v))
+        .collect();
     let (indexer, commit_index) = search::start_index();
     let ctx = Ctx {
         progress: signal(Progress::default()),
@@ -293,20 +411,22 @@ pub fn App() -> impl IntoElement {
         last_change: signal(None),
         reloads: signal(HashMap::new()),
         tick: signal(0),
-        filter: signal(dashboard::Filter::All),
-        matches: signal(None),
-        sort: signal(0),
         mrs: signal(MergeRequests::new()),
+        forge_off: signal(Vec::new()),
         forge: forge_tx,
+        ask,
+        visibility: signal(visibility),
+        pictures: signal(HashMap::new()),
+        asked_pictures: Rc::new(RefCell::new(HashSet::new())),
+        read_open: Rc::new(RefCell::new(HashSet::new())),
+        pipelines: signal(HashMap::new()),
         store: Rc::new(RefCell::new(None)),
         focus: Rc::new(RefCell::new(None)),
-        selected: signal(None),
         help: signal(false),
         loader: Rc::new(RefCell::new(None)),
         notice: signal(None),
         notices: Rc::new(Cell::new(0)),
         dragging: signal(false),
-        reveal: signal(None),
         palette: signal(false),
         commit_index,
         indexer,
@@ -315,13 +435,41 @@ pub fn App() -> impl IntoElement {
     keys::menu(&ctx);
     keys::bind(&ctx);
     {
-        let mrs = ctx.mrs;
+        let (mrs, off) = (ctx.mrs, ctx.forge_off);
+        let ctx = ctx.clone();
         spawn(async move {
-            while let Some(fetched) = forge_rx.recv().await {
-                mrs.update(|m| m.extend(fetched));
+            while let Some((fetched, hosts)) = forge_rx.recv().await {
+                // The first list of the open project names its branches: read
+                // them again, each with its pipeline.
+                let open = ctx.open.get_untracked();
+                let has_open = fetched.iter().any(|(id, _)| Some(id) == open.as_ref());
+                batch(|| {
+                    if !fetched.is_empty() {
+                        mrs.update(|m| m.extend(fetched));
+                    }
+                    if off.with_untracked(|o| *o != hosts) {
+                        off.set(hosts);
+                    }
+                });
+                if has_open {
+                    ctx.read_open_project();
+                }
             }
         });
     }
+    {
+        let ctx = ctx.clone();
+        spawn(async move {
+            while let Some(first) = detail_rx.recv().await {
+                let mut details = vec![first];
+                while let Ok(d) = detail_rx.try_recv() {
+                    details.push(d);
+                }
+                batch(|| details.into_iter().for_each(|d| take_detail(&ctx, d)));
+            }
+        });
+    }
+    remember_open(&ctx);
     {
         let ctx = ctx.clone();
         set_interval(forge::REFRESH_EVERY, move || ctx.refresh_merge_requests());
@@ -343,6 +491,9 @@ pub fn App() -> impl IntoElement {
     }
     let content = move || {
         let ctx = ctx.clone();
+        let (prefs, roots) = (ctx.prefs, ctx.roots);
+        let first_time =
+            computed(move || roots.with(Vec::is_empty) && prefs.with(|p| p.projects.is_empty()));
         let help = keys::help_overlay(&ctx);
         let palette = palette::overlay(&ctx);
         let (overlay, notice) = (drop_overlay(&ctx), notice(&ctx));
@@ -359,14 +510,21 @@ pub fn App() -> impl IntoElement {
                 adding::dropped(&on_drop, &e.uris);
             })
             .child(dynamic(move || {
-                let nothing_added = ctx.prefs.with(|p| p.projects.is_empty());
-                if ctx.roots.with(Vec::is_empty) && nothing_added {
+                // A memo: other prefs change often and must not draw the screens again.
+                if first_time.get() {
                     return first_run::first_run(&ctx);
                 }
-                match ctx.open.get() {
-                    Some(id) => project::project_screen(&ctx, &id),
-                    None => dashboard::dashboard(&ctx),
-                }
+                view()
+                    .flex_1()
+                    .flex_row()
+                    .child(sidebar::sidebar(&ctx))
+                    .child(dynamic({
+                        let ctx = ctx.clone();
+                        move || match ctx.open.get() {
+                            Some(id) => project::project_screen(&ctx, &id),
+                            None => nothing_open(&ctx),
+                        }
+                    }))
             }))
             .child(overlay)
             .child(notice)
@@ -376,6 +534,8 @@ pub fn App() -> impl IntoElement {
     let mut bar = TitleBarOptions::default();
     bar.style = TitleBarStyle::Hidden;
     bar.height = Some(px(44.0));
+    // Finder's inset: the buttons start 18 points in, centred in the 44-point bar.
+    bar.controls_offset = Some(point(Points(CONTROLS_X), Points(CONTROLS_Y)));
     let mut attributes = WindowAttributes::default();
     attributes.title_bar = Some(bar);
     // On macOS the app stays in the Dock when its window closes, so a Dock
@@ -389,6 +549,82 @@ pub fn App() -> impl IntoElement {
         .open(shown)
         .on_open_change(move |change| shown.set(change.open))
         .content(content)
+}
+
+/// Puts what the details thread found where the views read it.
+fn take_detail(ctx: &Ctx, d: forge::Detail) {
+    match d {
+        forge::Detail::Visibility(id, v) => {
+            if ctx.visibility.with_untracked(|m| m.get(&id) != Some(&v)) {
+                ctx.visibility.update(|m| {
+                    m.insert(id, v);
+                });
+            }
+        }
+        forge::Detail::Pipeline(id, number, found) => ctx.pipelines.update(|m| {
+            m.insert((id, number), found);
+        }),
+        forge::Detail::Avatar(host, email, path) => ctx.pictures.update(|m| {
+            m.insert(picture_key(&host, &email), path);
+        }),
+    }
+}
+
+/// Keeps the open project on disk, so the next launch opens it, and
+/// asks for what its title bar and branches need from the server.
+fn remember_open(ctx: &Ctx) {
+    let ctx = ctx.clone();
+    effect(move || {
+        let Some(id) = ctx.open.get() else { return };
+        untracked(|| {
+            data::save_last_project(&id);
+            ctx.read_open.borrow_mut().clear();
+            if let Some(p) = ctx.project(&id) {
+                ctx.ask_visibility(&p);
+                if ctx.mrs.with_untracked(|m| m.contains_key(&id)) {
+                    ctx.read_open_project();
+                } else {
+                    ctx.refresh_project(&p);
+                }
+            }
+        });
+    });
+}
+
+/// The right side when no project is open: a calm line.
+fn nothing_open(ctx: &Ctx) -> View {
+    let (projects, progress) = (ctx.projects, ctx.progress);
+    view()
+        .flex_1()
+        .child(
+            view()
+                .h(px(44.0))
+                .flex_none()
+                .border_b_1()
+                .border_color(style::hairline())
+                .window_drag(true),
+        )
+        .child(
+            view()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .pb(px(44.0))
+                .child(
+                    text(move || {
+                        if !progress.get().loaded {
+                            String::new()
+                        } else if projects.with(Vec::is_empty) {
+                            "No projects yet. Drop a repository on this window to add it."
+                                .to_owned()
+                        } else {
+                            "Pick a project on the left.".to_owned()
+                        }
+                    })
+                    .text_size(px(13.0))
+                    .text_color(c(DIM)),
+                ),
+        )
 }
 
 /// While files are dragged over the window: a frame over the content, and
@@ -481,11 +717,8 @@ fn apply(ctx: &Ctx, events: Vec<Event>, started: Instant) {
                     if new_head {
                         ctx.index_commits(&p);
                     }
-                    if moved
-                        && let Some(target) = forge::Target::of(&p)
-                        && let Some(store) = ctx.store.borrow().clone()
-                    {
-                        let _ = ctx.forge.send(forge::Request::One(target, store));
+                    if moved {
+                        ctx.refresh_project(&p);
                     }
                     ctx.last_change.set(Some(now()));
                     ctx.reloads
@@ -510,7 +743,6 @@ fn apply(ctx: &Ctx, events: Vec<Event>, started: Instant) {
                 }
             }
         }
-        dashboard::leave_empty_hidden(ctx);
     });
     if refresh {
         ctx.refresh_merge_requests();

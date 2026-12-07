@@ -1,34 +1,43 @@
-//! One project: its worktrees, changed files, history and the diff.
+//! One project: its branches and history, the files of what is selected, the
+//! diff of one file, and the merge request panel over them.
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gitublo_core::{
-    ChangeSummary, ChangedFile, Commit, FileStatus, MergeRequest, Project, RemoteKind, Worktree,
+    BranchBase, ChangeSummary, ChangedFile, Commit, FileStatus, MergeRequest, PipelineStatus,
+    Project, RemoteKind, Visibility,
 };
-use nsh_base::{DiffInline, DiffLayout, DiffView, DiffViewApi, DiffViewClasses, diff_view};
+use nsh_base::{DiffInline, DiffLayout, DiffViewClasses, diff_view};
 use nsh_core::element::desktop::title_bar as window_title_bar;
-use nsh_core::element::input;
 use nsh_core::prelude::*;
 
-use crate::data::{self, BIG, Big, Changes, Diff};
+use crate::data::{self, BIG, Big, Diff, Files};
 use crate::icons;
-use crate::merge_requests::{mr_line, of_branch, open_in_browser, panel, shown_mr, site};
+use crate::issue::{self, Issue};
+use crate::merge_requests::open_in_browser;
+use crate::sidebar::{file_manager, show_folder};
 use crate::style::{
-    ACCENT, AMBER, BG, CHROME, DIM, FG, FG2, FIELD, GREEN, MONO, MUTED, RED, ago_long, c, ca,
-    changed, day_label, format_size, hairline, plural, tilde, white_a,
+    ACCENT, AMBER, DIM, FAINT, FG, FG2, FG3, GREEN, GREY, LINK, MONO, MUTED, RED, ago_short, c, ca,
+    changed, date_time, day_label, format_size, hairline, plural, short_type, tag_color, tilde,
+    white_a,
 };
 use crate::widgets::{
-    avatars, commit_line, key_button, label, mono, outline_button, pill_switch, section, tile,
+    Badge, avatar, badge, faces, filter_field, key_cap, label, mono, section, tile, tip,
 };
 use crate::{Ctx, Focus};
 
+const MIDDLE_W: f32 = 330.0;
+const FILES_W: f32 = 280.0;
+/// The branch list shows about five rows, then scrolls.
+const BRANCHES_MAX_H: f32 = 220.0;
+
 #[derive(Clone)]
-enum Load<T> {
+pub(crate) enum Load<T> {
     Loading,
     Ready(T),
     Failed(String),
@@ -41,385 +50,561 @@ impl<T> PartialEq for Load<T> {
     }
 }
 
-/// What the diff panel shows. Files are named by path and commits by sha, so
-/// a reload that reorders the lists keeps showing the same one.
-#[derive(Clone, PartialEq, Debug)]
-enum Shown {
-    /// The worktree's changes; the file selected, if any, is scrolled to.
-    Working(Option<String>),
-    /// A changed file too big for the `DiffView`, as plain lines.
-    BigFile(String),
+/// A row of the branch list: a worktree, or a branch with a merge request
+/// and no worktree of its own.
+#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+pub enum RowKey {
+    Worktree(PathBuf),
+    Branch(String),
+}
+
+/// What the middle column has selected, and the files column shows.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Item {
+    Uncommitted,
+    Whole,
     Commit(String),
 }
 
-/// What makes the open worktree's data stale: a reload of the project
-/// that changed it gives a new key.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct BranchRow {
+    pub key: RowKey,
+    /// None when the HEAD is detached.
+    pub branch: Option<String>,
+    pub mr: Option<MergeRequest>,
+    pub changed: u32,
+    pub merged: bool,
+    /// Where git runs, and what the folder button opens.
+    pub folder: PathBuf,
+    pub is_worktree: bool,
+}
+
+impl BranchRow {
+    fn title(&self) -> String {
+        match (&self.mr, &self.branch) {
+            (Some(m), _) => m.title.clone(),
+            (None, Some(b)) => b.clone(),
+            (None, None) => "Detached HEAD".to_owned(),
+        }
+    }
+
+    fn badge(&self) -> Option<Badge> {
+        if self.merged {
+            return Some(Badge::Merged);
+        }
+        self.mr.as_ref().map(|m| Badge::Pipeline(m.pipeline))
+    }
+
+    /// Whether the filter keeps it: every word in its title, branch or number.
+    fn matches(&self, query: &str) -> bool {
+        let fields = [
+            self.title().to_lowercase(),
+            self.branch.clone().unwrap_or_default().to_lowercase(),
+            self.mr
+                .as_ref()
+                .map(MergeRequest::reference)
+                .unwrap_or_default(),
+        ];
+        query
+            .to_lowercase()
+            .split_whitespace()
+            .all(|w| fields.iter().any(|f| f.contains(w)))
+    }
+}
+
+/// The branch list: worktrees first, then branches with an open merge
+/// request, newest first, then the default branch.
+pub(crate) fn branch_rows(p: &Project, mrs: &[MergeRequest]) -> Vec<BranchRow> {
+    let mr_of = |b: &str| mrs.iter().find(|m| m.is_for(b)).cloned();
+    let mut rows: Vec<BranchRow> = p
+        .worktrees
+        .iter()
+        .map(|w| BranchRow {
+            key: RowKey::Worktree(w.path.clone()),
+            branch: w.branch.clone(),
+            mr: w.branch.as_deref().and_then(mr_of),
+            changed: changed(&w.changes),
+            merged: w.merged,
+            folder: w.path.clone(),
+            is_worktree: true,
+        })
+        .collect();
+    let has = |rows: &[BranchRow], b: &str| rows.iter().any(|r| r.branch.as_deref() == Some(b));
+    let mut others: Vec<&MergeRequest> = mrs.iter().filter(|m| !m.from_fork).collect();
+    others.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
+    for m in others {
+        if !has(&rows, &m.source_branch) {
+            rows.push(BranchRow {
+                key: RowKey::Branch(m.source_branch.clone()),
+                branch: Some(m.source_branch.clone()),
+                mr: Some(m.clone()),
+                changed: 0,
+                merged: false,
+                folder: p.path.clone(),
+                is_worktree: false,
+            });
+        }
+    }
+    if let Some(main) = &p.default_branch
+        && !has(&rows, main)
+    {
+        rows.push(BranchRow {
+            key: RowKey::Branch(main.clone()),
+            branch: Some(main.clone()),
+            mr: None,
+            changed: 0,
+            merged: false,
+            folder: p.path.clone(),
+            is_worktree: false,
+        });
+    }
+    rows
+}
+
+/// What makes the selected row's data stale: a reload that changed it.
 #[derive(Clone, PartialEq)]
-struct WorktreeKey {
-    path: PathBuf,
+struct LoadKey {
+    row: RowKey,
+    folder: PathBuf,
     branch: Option<String>,
+    is_worktree: bool,
     changes: ChangeSummary,
     head: Option<String>,
-    /// Watcher reloads of the project: an edit that keeps the line counts, or
-    /// a new HEAD in a linked worktree, changes nothing else here.
+    /// Watcher reloads: an edit that keeps the line counts changes nothing else.
     reload: u64,
 }
 
-pub fn project_screen(ctx: &Ctx, id: &str) -> View {
-    let projects = ctx.projects;
-    let project = {
-        let id = id.to_owned();
-        computed(move || projects.with(|ps| ps.iter().find(|p| p.id == id).cloned()))
-    };
-    let reloads = {
-        let (id, reloads) = (id.to_owned(), ctx.reloads);
-        computed(move || reloads.with(|r| r.get(&id).copied().unwrap_or(0)))
-    };
-    // By path: a reload can add, drop or reorder linked worktrees.
-    let worktree = signal(None::<PathBuf>);
-    let state = mr_state(ctx, id);
-    let MrState {
-        mrs, tab, chosen, ..
-    } = state;
-    let key = computed(move || {
-        let p = project.get()?;
-        let w = worktree
-            .with(|sel| {
-                sel.as_ref()
-                    .and_then(|s| p.worktrees.iter().find(|w| &w.path == s))
-            })
-            .or(p.worktrees.first())?;
-        let head = if w.is_main {
-            p.last_commit.as_ref().map(|c| c.sha.clone())
-        } else {
-            None
-        };
-        Some(WorktreeKey {
-            path: w.path.clone(),
-            branch: w.branch.clone(),
-            changes: w.changes.clone(),
-            head,
-            reload: reloads.get(),
-        })
-    });
-    let changes = signal(Load::<Rc<Changes>>::Loading);
-    let commits = signal(Load::<Rc<Vec<Commit>>>::Loading);
-    let shown = signal(Shown::Working(None));
-    let path_changed = computed(move || key.with(|k| k.as_ref().map(|k| k.path.clone())));
-    let controls = Controls {
-        project,
-        worktree,
-        tab,
-        chosen,
-        shown,
-        inline: state.inline,
-        layout: state.layout,
-        has_mrs: computed(move || mrs.with(|l| !l.is_empty())),
-        pending: signal(None),
-        reveal: signal(None),
-    };
-    controls.start(ctx, path_changed);
-    load_worktree(key, changes, commits);
-    let rows = Rc::new(RefCell::new(HashMap::new()));
-    let history_list = element_ref();
-    reveal_commit(controls.reveal, commits, &rows, history_list);
-    let query = search_query(controls.reveal);
-    changes_tab_without_mr(path_changed, key, state);
-    bind_keys(
-        ctx,
-        Keys {
-            project,
-            worktree,
-            key,
-            commits,
-            shown,
-            state,
-            rows: rows.clone(),
-            history_list,
-            query,
-        },
-    );
-    let exists = computed(move || project.with(Option::is_some));
-    let body = dynamic(move || {
-        exists.get().then(|| {
-            view()
-                .flex_1()
-                .flex_row()
-                .min_h(px(0.0))
-                .child(aside(project, worktree, key, changes, shown, (mrs, tab)))
-                .child(history(
-                    key,
-                    commits,
-                    shown,
-                    query,
-                    (rows.clone(), history_list),
-                ))
-                .child(diff_panel(key, changes, commits, shown, state))
-        })
-    });
-    view()
-        .flex_1()
-        .child(dynamic({
-            let ctx = ctx.clone();
-            move || match project.get() {
-                Some(p) => title_bar(&ctx, &p, key, mrs),
-                None => title_bar_gone(&ctx),
-            }
-        }))
-        .child(body)
+/// The screen's state, shared by its parts.
+#[derive(Clone, Copy)]
+pub(crate) struct Screen {
+    id: Memo<String>,
+    project: Memo<Option<Project>>,
+    mrs: Memo<Rc<Vec<MergeRequest>>>,
+    rows: Memo<Rc<Vec<BranchRow>>>,
+    row: Signal<Option<RowKey>>,
+    current: Memo<Option<BranchRow>>,
+    key: Memo<Option<LoadKey>>,
+    commits: Signal<Load<Rc<Vec<Commit>>>>,
+    changes: Signal<Load<Rc<Files>>>,
+    base: Signal<Load<Option<BranchBase>>>,
+    item: Signal<Option<Item>>,
+    shown: Memo<Option<Item>>,
+    item_files: Signal<Load<Rc<Files>>>,
+    file: Signal<Option<String>>,
+    pub panel: Signal<bool>,
+    pub menu: Signal<bool>,
+    branch_q: Signal<String>,
+    commit_q: Signal<String>,
+    file_q: Signal<String>,
+    fields: [ElementRef; 3],
+    /// The list the arrow keys move in: 0 branches, 1 history, 2 files.
+    active: Signal<usize>,
+    history_list: ElementRef,
+    /// A commit to scroll the history to once it has loaded.
+    reveal: Signal<Option<String>>,
 }
 
 /// What the palette changes on the open project screen.
 #[derive(Clone, Copy)]
 pub(crate) struct Controls {
-    project: Memo<Option<Project>>,
-    worktree: Signal<Option<PathBuf>>,
-    tab: Signal<usize>,
-    chosen: Signal<Option<u64>>,
-    shown: Signal<Shown>,
-    pub inline: Signal<usize>,
-    pub layout: Signal<usize>,
-    has_mrs: Memo<bool>,
-    /// What to show once the worktree asked for is on screen.
-    pending: Signal<Option<Pending>>,
-    /// A commit to scroll the history to once it has loaded.
-    reveal: Signal<Option<String>>,
-}
-
-#[derive(Clone, PartialEq)]
-struct Pending {
-    path: PathBuf,
-    shown: Shown,
-    chosen: Option<u64>,
+    screen: Screen,
 }
 
 impl Controls {
     /// Shows a worktree, a merge request or a commit of this project.
     pub fn show(&self, focus: Focus) {
-        let Some(p) = self.project.get_untracked() else {
-            return;
-        };
-        let main = p.worktrees.first().map(|w| w.path.clone());
-        let (path, tab, shown, chosen) = match focus {
-            Focus::Worktree(path) => (Some(path), 0, Shown::Working(None), None),
-            Focus::MergeRequest { branch, number } => {
-                let path = p
-                    .worktrees
-                    .iter()
-                    .find(|w| w.branch.as_deref() == Some(branch.as_str()))
-                    .map(|w| w.path.clone());
-                (path.or(main), 1, Shown::Working(None), Some(number))
+        let s = self.screen;
+        match focus {
+            Focus::Worktree(path) => pick_row(s, RowKey::Worktree(path)),
+            Focus::MergeRequest { branch, .. } => {
+                let key = s.rows.with_untracked(|rows| {
+                    rows.iter()
+                        .find(|r| r.branch.as_deref() == Some(branch.as_str()))
+                        .map(|r| r.key.clone())
+                });
+                if let Some(key) = key {
+                    pick_row(s, key);
+                }
+                s.panel.set(true);
             }
             Focus::Commit(sha) => {
-                self.reveal.set(Some(sha.clone()));
-                (main, 0, Shown::Commit(sha), None)
-            }
-        };
-        let Some(path) = path else { return };
-        // The effect on a new worktree takes it; on the same one, nothing runs.
-        self.pending.set(Some(Pending {
-            path: path.clone(),
-            shown: shown.clone(),
-            chosen,
-        }));
-        batch(|| {
-            self.worktree.set(Some(path));
-            self.tab.set(tab);
-            self.shown.set(shown);
-            self.chosen.set(chosen);
-        });
-    }
-
-    /// Resets the selection on a new worktree, takes the focus asked for, and
-    /// lets the palette reach this screen while it shows.
-    fn start(&self, ctx: &Ctx, path_changed: Memo<Option<PathBuf>>) {
-        // A new worktree resets the selection, unless a focus asked for this
-        // one; a reload of the same worktree keeps it.
-        let this = *self;
-        effect(move || {
-            let path = path_changed.get();
-            let pending = untracked(|| this.pending.get());
-            untracked(|| this.pending.set(None));
-            let (next, number) = match pending {
-                Some(p) if Some(&p.path) == path.as_ref() => (p.shown, p.chosen),
-                _ => (Shown::Working(None), None),
-            };
-            untracked(|| {
-                this.shown.set(next);
-                this.chosen.set(number);
-            });
-        });
-        if let Some(focus) = ctx.focus.take() {
-            self.show(focus);
-        }
-        *ctx.screen.borrow_mut() = Some(*self);
-        {
-            let (screen, pending) = (ctx.screen.clone(), self.pending);
-            cleanup(move || {
-                let mut screen = screen.borrow_mut();
-                if screen.is_some_and(|s| s.pending == pending) {
-                    *screen = None;
+                let first = s
+                    .rows
+                    .with_untracked(|rows| rows.first().map(|r| r.key.clone()));
+                if let Some(key) = first {
+                    pick_row(s, key);
                 }
-            });
+                s.commit_q.set(String::new());
+                s.item.set(Some(Item::Commit(sha.clone())));
+                s.reveal.set(Some(sha));
+            }
         }
     }
 
     pub fn toggle_mr_panel(&self) {
-        if self.has_mrs.get_untracked() {
-            self.tab.update(|t| *t = 1 - *t);
+        toggle_panel(self.screen);
+    }
+}
+
+/// Selects a branch row: its own history and changes show.
+fn pick_row(s: Screen, key: RowKey) {
+    if s.row.with_untracked(|r| r.as_ref() == Some(&key)) {
+        return;
+    }
+    batch(|| {
+        s.row.set(Some(key));
+        s.item.set(None);
+        s.file.set(None);
+    });
+}
+
+fn pick_item(s: Screen, item: Item) {
+    batch(|| {
+        s.item.set(Some(item));
+        s.file.set(None);
+        s.active.set(1);
+    });
+}
+
+fn toggle_panel(s: Screen) {
+    let has = s
+        .current
+        .with_untracked(|r| r.as_ref().is_some_and(|r| r.mr.is_some()));
+    s.panel.update(|p| *p = has && !*p);
+}
+
+pub fn project_screen(ctx: &Ctx, id: &str) -> View {
+    let s = screen_state(ctx, id);
+    load_row(ctx, s, std::time::Instant::now());
+    load_item(s);
+    reveal_commit(s);
+    bind_keys(ctx, s);
+    *ctx.screen.borrow_mut() = Some(Controls { screen: s });
+    {
+        let screen = ctx.screen.clone();
+        let panel = s.panel;
+        cleanup(move || {
+            let mut screen = screen.borrow_mut();
+            if screen.is_some_and(|c| c.screen.panel == panel) {
+                *screen = None;
+            }
+        });
+    }
+    if let Some(focus) = ctx.focus.take() {
+        Controls { screen: s }.show(focus);
+    }
+    let exists = computed(move || s.project.with(Option::is_some));
+    let ctx2 = ctx.clone();
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .relative()
+        .child(dynamic(move || {
+            if !exists.get() {
+                return gone();
+            }
+            let ctx = ctx2.clone();
+            view()
+                .flex_1()
+                .child(title_bar(&ctx, s))
+                .child(
+                    view()
+                        .flex_1()
+                        .flex_row()
+                        .min_h(px(0.0))
+                        .child(middle(&ctx, s))
+                        .child(files_column(&ctx, s))
+                        .child(diff_column(&ctx, s)),
+                )
+                .child(crate::mr_panel::panel(&ctx, s.panel, s.current, s.project))
+                .child(crate::diff_menu::menu(&ctx, s.menu))
+        }))
+}
+
+fn screen_state(ctx: &Ctx, id: &str) -> Screen {
+    let projects = ctx.projects;
+    let id_memo = {
+        let id = id.to_owned();
+        computed(move || id.clone())
+    };
+    let project = {
+        let id = id.to_owned();
+        computed(move || projects.with(|ps| ps.iter().find(|p| p.id == id).cloned()))
+    };
+    let mrs = {
+        let (id, mrs) = (id.to_owned(), ctx.mrs);
+        computed(move || Rc::new(mrs.with(|m| m.get(&id).cloned().unwrap_or_default())))
+    };
+    let rows = computed(move || {
+        let p = project.get();
+        Rc::new(
+            p.map(|p| mrs.with(|m| branch_rows(&p, m)))
+                .unwrap_or_default(),
+        )
+    });
+    let row = signal(None::<RowKey>);
+    let current = computed(move || {
+        rows.with(|rs| {
+            row.with(|k| k.as_ref().and_then(|k| rs.iter().find(|r| &r.key == k)))
+                .or(rs.first())
+                .cloned()
+        })
+    });
+    let reloads = {
+        let (id, reloads) = (id.to_owned(), ctx.reloads);
+        computed(move || reloads.with(|r| r.get(&id).copied().unwrap_or(0)))
+    };
+    let key = computed(move || {
+        let r = current.get()?;
+        let p = project.get()?;
+        let w = p
+            .worktrees
+            .iter()
+            .find(|w| RowKey::Worktree(w.path.clone()) == r.key);
+        Some(LoadKey {
+            row: r.key.clone(),
+            folder: r.folder.clone(),
+            branch: r.branch.clone(),
+            is_worktree: r.is_worktree,
+            changes: w.map(|w| w.changes.clone()).unwrap_or_default(),
+            head: w
+                .filter(|w| w.is_main)
+                .and_then(|_| p.last_commit.as_ref().map(|c| c.sha.clone())),
+            reload: reloads.get(),
+        })
+    });
+    let commits = signal(Load::<Rc<Vec<Commit>>>::Loading);
+    let changes = signal(Load::<Rc<Files>>::Loading);
+    let base = signal(Load::<Option<BranchBase>>::Loading);
+    let item = signal(None::<Item>);
+    let shown = default_item(item, key, changes, base, commits);
+    Screen {
+        id: id_memo,
+        project,
+        mrs,
+        rows,
+        row,
+        current,
+        key,
+        commits,
+        changes,
+        base,
+        item,
+        shown,
+        item_files: signal(Load::Loading),
+        file: signal(None),
+        panel: signal(false),
+        menu: signal(false),
+        branch_q: signal(String::new()),
+        commit_q: signal(String::new()),
+        file_q: signal(String::new()),
+        fields: [element_ref(), element_ref(), element_ref()],
+        active: signal(1),
+        history_list: element_ref(),
+        reveal: signal(None),
+    }
+}
+
+/// The item shown: the one picked, else the changes, else the branch, else
+/// its last commit.
+fn default_item(
+    item: Signal<Option<Item>>,
+    key: Memo<Option<LoadKey>>,
+    changes: Signal<Load<Rc<Files>>>,
+    base: Signal<Load<Option<BranchBase>>>,
+    commits: Signal<Load<Rc<Vec<Commit>>>>,
+) -> Memo<Option<Item>> {
+    computed(move || {
+        if let Some(i) = item.get() {
+            return Some(i);
         }
+        // Until the user picks one: the changes, else the branch, else its last commit.
+        let worktree = key.with(|k| k.as_ref().is_some_and(|k| k.is_worktree));
+        if worktree {
+            match changes.get() {
+                Load::Ready(c) if !c.files.is_empty() => return Some(Item::Uncommitted),
+                Load::Loading => return None,
+                _ => {}
+            }
+        }
+        match base.get() {
+            Load::Ready(Some(b)) if b.commits > 0 => return Some(Item::Whole),
+            Load::Loading => return None,
+            _ => {}
+        }
+        match commits.get() {
+            Load::Ready(list) => list.first().map(|c| Item::Commit(c.sha.clone())),
+            _ => worktree.then_some(Item::Uncommitted),
+        }
+    })
+}
+
+/// Loads the history, the uncommitted changes and the branch's base of the
+/// selected row, again when the watcher reloads it.
+fn load_row(ctx: &Ctx, s: Screen, opened: std::time::Instant) {
+    // Loads can end in any order: only the one started last may land.
+    let generation = Rc::new(Cell::new(0u64));
+    let last_row = Rc::new(std::cell::RefCell::new(None::<RowKey>));
+    let timed = Rc::new(Cell::new(false));
+    let ctx = ctx.clone();
+    effect(move || {
+        let Some(k) = s.key.get() else { return };
+        let current = generation.get() + 1;
+        generation.set(current);
+        // Only a new row blanks the columns: a reload swaps the data in place.
+        if last_row.borrow().as_ref() != Some(&k.row) {
+            *last_row.borrow_mut() = Some(k.row.clone());
+            untracked(|| {
+                batch(|| {
+                    s.commits.set(Load::Loading);
+                    s.changes.set(Load::Loading);
+                    s.base.set(Load::Loading);
+                });
+            });
+        }
+        let (folder, branch, worktree) = (k.folder.clone(), k.branch.clone(), k.is_worktree);
+        let latest = generation.clone();
+        let remote = untracked(|| {
+            s.project
+                .with(|p| p.as_ref().and_then(|p| p.remote.clone()))
+        });
+        let ctx = ctx.clone();
+        let timed = timed.clone();
+        spawn(async move {
+            let loaded = blocking(move || {
+                let rev = match (&branch, worktree) {
+                    (Some(b), true) => Some(format!("refs/heads/{b}")),
+                    (Some(b), false) => data::branch_ref(&folder, b),
+                    (None, _) => None,
+                };
+                if !worktree && rev.is_none() {
+                    return (Err(MISSING.to_owned()), None, None);
+                }
+                let commits = data::load_commits(&folder, rev.as_deref());
+                let base = data::load_base(&folder, rev.as_deref().unwrap_or("HEAD"));
+                let changes = worktree.then(|| data::load_changes(&folder));
+                (commits, base, changes)
+            })
+            .await;
+            if latest.get() != current {
+                return;
+            }
+            let Ok((commits, base, changes)) = loaded else {
+                return;
+            };
+            if let (Ok(list), Some(remote)) = (&commits, &remote) {
+                let mut emails: Vec<String> = Vec::new();
+                for c in list {
+                    for e in &c.emails {
+                        if !emails.contains(e) {
+                            emails.push(e.clone());
+                        }
+                    }
+                }
+                ctx.ask_pictures(remote, &emails, list.first().map(|c| c.sha.clone()));
+            }
+            batch(|| {
+                s.commits.set(match commits {
+                    Ok(c) => Load::Ready(Rc::new(c)),
+                    Err(e) => Load::Failed(e),
+                });
+                s.base.set(Load::Ready(base));
+                s.changes.set(match changes {
+                    Some(Ok(c)) => Load::Ready(Rc::new(c)),
+                    Some(Err(e)) => Load::Failed(e),
+                    None => Load::Failed(String::new()),
+                });
+            });
+            if !timed.replace(true) {
+                log::info!(
+                    "project on screen {} ms after it opened",
+                    opened.elapsed().as_millis()
+                );
+            }
+        });
+    });
+}
+
+const MISSING: &str = "This branch is not on this machine yet";
+
+/// Loads the files and patch of the whole branch or of a commit when chosen.
+fn load_item(s: Screen) {
+    let generation = Rc::new(Cell::new(0u64));
+    effect(move || {
+        let item = s.shown.get();
+        let folder = s.key.with(|k| k.as_ref().map(|k| k.folder.clone()));
+        let current = generation.get() + 1;
+        generation.set(current);
+        let Some(folder) = folder else { return };
+        let target = match item {
+            Some(Item::Commit(sha)) => Ok(sha),
+            Some(Item::Whole) => match s.base.get() {
+                Load::Ready(Some(b)) => Err(b),
+                _ => return,
+            },
+            _ => return,
+        };
+        untracked(|| s.item_files.set(Load::Loading));
+        let latest = generation.clone();
+        spawn(async move {
+            let loaded = blocking(move || match target {
+                Ok(sha) => data::load_commit(&folder, &sha),
+                Err(base) => data::load_range(&folder, &base),
+            })
+            .await;
+            if latest.get() != current {
+                return;
+            }
+            s.item_files.set(match loaded {
+                Ok(Ok(f)) => Load::Ready(Rc::new(f)),
+                Ok(Err(e)) => Load::Failed(e),
+                Err(e) => Load::Failed(e.to_string()),
+            });
+        });
+    });
+}
+
+/// The files of what is selected.
+fn files_of(s: Screen) -> Load<Rc<Files>> {
+    match s.shown.get() {
+        Some(Item::Uncommitted) => s.changes.get(),
+        Some(_) => s.item_files.get(),
+        None => Load::Loading,
     }
 }
 
 /// Scrolls the history to the commit `reveal` names once the list has it.
-fn reveal_commit(
-    reveal: Signal<Option<String>>,
-    commits: Signal<Load<Rc<Vec<Commit>>>>,
-    rows: &CommitRows,
-    list: ElementRef,
-) {
-    let rows = rows.clone();
+fn reveal_commit(s: Screen) {
     effect(move || {
-        let Some(sha) = reveal.get() else { return };
-        let Load::Ready(found) = commits.get() else {
+        let Some(sha) = s.reveal.get() else { return };
+        let Load::Ready(found) = s.commits.get() else {
             return;
         };
         let Some(at) = found.iter().position(|c| c.sha == sha) else {
             return;
         };
-        untracked(|| reveal.set(None));
-        let row = rows.borrow().get(&sha).copied();
+        untracked(|| s.reveal.set(None));
+        let list = s.history_list;
         // After the list has drawn its rows.
-        set_timeout(Duration::from_millis(30), move || match row {
-            Some(row) => {
-                let mut options = RevealOptions::default();
-                options.vertical = ScrollAlignment::Nearest;
-                options.animated = false;
-                row.reveal(options);
-            }
-            None => list.scroll_to_index(
+        set_timeout(Duration::from_millis(30), move || {
+            list.scroll_to_index(
                 u32::try_from(at).unwrap_or(u32::MAX),
                 percentage(0.5),
                 Points(0.0),
                 false,
-            ),
+            );
         });
     });
 }
 
-/// The history's search. A commit to reveal must not hide behind it.
-fn search_query(reveal: Signal<Option<String>>) -> Signal<String> {
-    let query = signal(String::new());
-    effect(move || {
-        if reveal.with(Option::is_some) {
-            untracked(|| query.set(String::new()));
-        }
-    });
-    query
-}
-
-/// A worktree whose branch has no merge request opens on its changes, unless
-/// one was asked for.
-fn changes_tab_without_mr(
-    path_changed: Memo<Option<PathBuf>>,
-    key: Memo<Option<WorktreeKey>>,
-    state: MrState,
-) {
-    effect(move || {
-        path_changed.get();
-        untracked(|| {
-            if state.chosen.get().is_some() {
-                return;
-            }
-            let branch = key.with(|k| k.as_ref().and_then(|k| k.branch.clone()));
-            let own = branch.is_some_and(|b| state.mrs.with(|l| of_branch(l, &b).is_some()));
-            if !own {
-                state.tab.set(0);
-            }
-        });
-    });
-}
-
-/// The project's merge requests, and what the diff column shows of them.
-fn mr_state(ctx: &Ctx, id: &str) -> MrState {
-    let mrs = {
-        let (id, mrs) = (id.to_owned(), ctx.mrs);
-        computed(move || Rc::new(mrs.with(|m| m.get(&id).cloned().unwrap_or_default())))
-    };
-    // 0: the changes, 1: the merge requests.
-    let tab = signal(0usize);
-    let chosen = signal(None::<u64>);
-    let kind = ctx
-        .project(id)
-        .and_then(|p| p.remote.map(|r| r.kind))
-        .unwrap_or(RemoteKind::GitLab);
-    MrState {
-        mrs,
-        tab,
-        chosen,
-        kind,
-        inline: signal(2usize),
-        layout: signal(1usize),
-    }
-}
-
-/// Loads the changes and the history of the worktree on show, again when it changes.
-fn load_worktree(
-    key: Memo<Option<WorktreeKey>>,
-    changes: Signal<Load<Rc<Changes>>>,
-    commits: Signal<Load<Rc<Vec<Commit>>>>,
-) {
-    // Loads can end in any order: only the one started last may land.
-    let generation = Rc::new(Cell::new(0u64));
-    effect(move || {
-        let Some(k) = key.get() else { return };
-        let current = generation.get() + 1;
-        generation.set(current);
-        let (path, branch) = (k.path.clone(), k.branch.clone());
-        // Only the first load blanks the panels: a refresh swaps the data in place.
-        let latest = generation.clone();
-        spawn(async move {
-            let loaded = blocking(move || data::load_changes(&path)).await;
-            if latest.get() != current {
-                return;
-            }
-            changes.set(match loaded {
-                Ok(Ok(c)) => Load::Ready(Rc::new(c)),
-                Ok(Err(e)) => Load::Failed(e),
-                Err(e) => Load::Failed(e.to_string()),
-            });
-        });
-        let path = k.path.clone();
-        let latest = generation.clone();
-        spawn(async move {
-            let loaded = blocking(move || data::load_commits(&path, branch.as_deref())).await;
-            if latest.get() != current {
-                return;
-            }
-            commits.set(match loaded {
-                Ok(Ok(c)) => Load::Ready(Rc::new(c)),
-                Ok(Err(e)) => Load::Failed(e),
-                Err(e) => Load::Failed(e.to_string()),
-            });
-        });
-    });
-}
-
-fn back_button(ctx: &Ctx) -> View {
-    let open = ctx.open;
-    view()
-        .flex_row()
-        .items_center()
-        .gap(px(4.0))
-        .h(px(26.0))
-        .px(px(6.0))
-        .rounded(px(6.0))
-        .cursor(Cursor::Pointer)
-        .window_drag(false)
-        .hover(|s| s.bg(white_a(0.06)))
-        .on_press(move || open.set(None))
-        .child(icons::back(14.0, c(MUTED)))
-        .child(label("All projects", 13.0, MUTED))
+fn gone() -> View {
+    view().flex_1().child(bar_row()).child(
+        view().flex_1().items_center().justify_center().child(label(
+            "This repository is no longer there",
+            13.0,
+            DIM,
+        )),
+    )
 }
 
 fn bar_row() -> View {
@@ -429,79 +614,220 @@ fn bar_row() -> View {
         .flex_row()
         .items_center()
         .gap(px(12.0))
-        .pl(move || window_title_bar().left + px(12.0))
-        .pr(move || window_title_bar().right + px(16.0))
-        .bg(c(CHROME))
+        .pl(px(16.0))
+        .pr(move || window_title_bar().right + px(12.0))
         .border_b_1()
         .border_color(hairline())
         .window_drag(true)
 }
 
-fn title_bar_gone(ctx: &Ctx) -> View {
-    bar_row()
-        .child(back_button(ctx))
-        .child(label("This repository is no longer there", 13.0, DIM))
+/// A borderless button of the title bar, with its key cap.
+fn bar_button(icon: Option<Svg>, text: impl Into<SharedString>, keys: &str) -> View {
+    view()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .gap(px(7.0))
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(7.0))
+        .cursor(Cursor::Pointer)
+        .window_drag(false)
+        .hover(|s| s.bg(white_a(0.06)))
+        .child(icon)
+        .child(label(text, 12.0, FG2))
+        .child(key_cap(keys))
 }
 
-fn title_bar(
-    ctx: &Ctx,
-    p: &Project,
-    key: Memo<Option<WorktreeKey>>,
-    mrs: Memo<Rc<Vec<MergeRequest>>>,
-) -> View {
-    let mut facts = Vec::new();
-    if let Some(tag) = &p.latest_tag {
-        facts.push(format!(
-            "{} since {tag}",
-            plural(p.commits_since_tag as usize, "commit", "commits")
-        ));
-    }
-    facts.push(plural(p.worktrees.len(), "worktree", "worktrees"));
-    if p.stashes > 0 {
-        facts.push(plural(p.stashes as usize, "stash", "stashes"));
-    }
-    // The selected worktree's merge request if it has one, as `mod+o` opens.
-    let remote = p.remote.clone().map(|r| {
+/// "running", "passed": the word after a merge request's title.
+fn pipeline_word(p: Option<PipelineStatus>) -> Option<(&'static str, u32)> {
+    Some(match p? {
+        PipelineStatus::Passed => ("passed", GREEN),
+        PipelineStatus::Failed => ("failed", RED),
+        PipelineStatus::Running => ("running", LINK),
+        PipelineStatus::Pending => ("waiting", DIM),
+        PipelineStatus::Manual => ("manual", DIM),
+        PipelineStatus::Canceled => ("canceled", DIM),
+        PipelineStatus::Skipped => ("skipped", DIM),
+    })
+}
+
+/// The issue of the selected row, from its branch and merge request.
+fn issue_of(ctx: &Ctx, s: Screen) -> Option<Issue> {
+    let r = s.current.get()?;
+    let remote = s
+        .project
+        .with(|p| p.as_ref().and_then(|p| p.remote.clone()));
+    let pattern = ctx.prefs.with(|p| p.issue_url.clone());
+    issue::find(
+        r.branch.as_deref(),
+        r.mr.as_ref(),
+        remote.as_ref(),
+        pattern.as_deref(),
+    )
+}
+
+fn title_bar(ctx: &Ctx, s: Screen) -> View {
+    let head = {
+        let ctx = ctx.clone();
         dynamic(move || {
-            let branch = key.with(|k| k.as_ref().and_then(|k| k.branch.clone()));
-            let list = mrs.get();
-            let mr = branch.and_then(|b| of_branch(&list, &b).cloned());
-            let (title, url) = match mr {
-                Some(m) => (format!("Open {} in {}", m.reference(), site(r.kind)), m.url),
-                None => (format!("Open in {}", site(r.kind)), r.web_url.clone()),
-            };
-            key_button(title, "mod+o", move || open_in_browser(url.clone()))
+            let p = s.project.get()?;
+            Some(project_head(&ctx, &p))
         })
+    };
+    let finder = view()
+        .tooltip(tip("Show this worktree in the file manager"))
+        .on_press(move || {
+            if let Some(r) = s.current.get_untracked() {
+                show_folder(r.folder);
+            }
+        })
+        .child(bar_button(
+            Some(icons::finder(14.0, c(FG2))),
+            file_manager(),
+            "shift+mod+f",
+        ));
+    let issue = {
+        let ctx = ctx.clone();
+        dynamic(move || {
+            let found = issue_of(&ctx, s)?;
+            let url = found.url.clone();
+            Some(
+                bar_button(
+                    Some(icons::ticket(13.0, c(FG2))),
+                    found.label.clone(),
+                    "mod+i",
+                )
+                .tooltip(tip(format!("Open issue {}", found.label)))
+                .on_press(move || open_in_browser(url.clone())),
+            )
+        })
+    };
+    let mr = dynamic(move || {
+        let m = s.current.get()?.mr?;
+        let word = pipeline_word(m.pipeline);
+        let panel = s.panel;
+        Some(
+            view()
+                .flex_row()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .items_center()
+                .gap(px(7.0))
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(7.0))
+                .cursor(Cursor::Pointer)
+                .window_drag(false)
+                .bg(move || {
+                    if panel.get() {
+                        ca(ACCENT, 0.16)
+                    } else {
+                        white_a(0.0)
+                    }
+                })
+                .hover(|st| st.bg(white_a(0.06)))
+                .label(format!("Show merge request {}", m.reference()))
+                .test_id("mr-button")
+                .on_press(move || toggle_panel(s))
+                .child(badge(Badge::Pipeline(m.pipeline)))
+                .child(label(m.reference(), 12.0, FG).flex_none())
+                .child(
+                    label(m.title.clone(), 12.0, DIM)
+                        .truncate()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0),
+                )
+                .child(word.map(|(w, color)| label(w, 12.0, color).flex_none()))
+                .child(key_cap("shift+mod+m")),
+        )
     });
+    bar_row()
+        .child(head)
+        .child(view().flex_1().min_w(px(8.0)))
+        .child(finder)
+        .child(issue)
+        .child(mr)
+}
+
+/// Tile, name, visibility, star and path. The name is never cut.
+fn project_head(ctx: &Ctx, p: &Project) -> View {
+    let id = p.id.clone();
+    let visibility = {
+        let (vis, id) = (ctx.visibility, id.clone());
+        let has_remote = p.remote.is_some();
+        dynamic(move || {
+            if !has_remote {
+                return None;
+            }
+            let v = vis.with(|m| m.get(&id).copied())?;
+            let (icon, word, hint) = match v {
+                Visibility::Private => (
+                    icons::lock(12.0, c(MUTED)),
+                    "Private",
+                    "Only members can see this repository",
+                ),
+                Visibility::Internal => (
+                    icons::building(12.0, c(MUTED)),
+                    "Internal",
+                    "Everyone signed in to the server can see this repository",
+                ),
+                Visibility::Public => (
+                    icons::globe(12.0, c(MUTED)),
+                    "Public",
+                    "Anyone can see this repository",
+                ),
+            };
+            Some(
+                view()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.0))
+                    .tooltip(tip(hint))
+                    .child(icon)
+                    .child(label(word, 12.0, MUTED)),
+            )
+        })
+    };
     let star = {
         let ctx = ctx.clone();
-        let id = p.id.clone();
-        let fav_id = id.clone();
-        let prefs = ctx.prefs;
+        let (prefs, fav) = (ctx.prefs, id.clone());
+        let id = id.clone();
         view()
-            .size(px(24.0))
+            .size(px(20.0))
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded(px(6.0))
+            .rounded(px(5.0))
             .cursor(Cursor::Pointer)
             .window_drag(false)
             .hover(|s| s.bg(white_a(0.06)))
             .on_press(move || ctx.edit_prefs(|pr| pr.toggle_favourite(&id)))
             .child(dynamic(move || {
-                let on = prefs.with(|pr| pr.is_favourite(&fav_id));
-                icons::star(14.0, if on { c(AMBER) } else { white_a(0.22) })
+                let on = prefs.with(|pr| pr.is_favourite(&fav));
+                icons::star(12.0, if on { c(AMBER) } else { white_a(0.22) }).label(if on {
+                    "Favourite"
+                } else {
+                    "Add to favourites"
+                })
             }))
     };
-    let menu_ctx = ctx.clone();
-    let menu_id = p.id.clone();
-    bar_row()
-        .on_context_menu(move |_: &ContextMenuEvent| {
-            crate::dashboard::project_menu(&menu_ctx, &menu_id);
-        })
-        .child(back_button(ctx))
+    let menu = (ctx.clone(), id);
+    view()
+        .flex_row()
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
+        .items_center()
+        .gap(px(12.0))
+        .on_context_menu(move |_: &ContextMenuEvent| crate::sidebar::project_menu(&menu.0, &menu.1))
         .child(tile(&p.name, 24.0))
-        .child(label(p.name.clone(), 15.0, FG).font_weight(FontWeight(650)))
+        .child(
+            label(p.name.clone(), 15.0, FG)
+                .font_weight(FontWeight(650))
+                .flex_none(),
+        )
+        .child(visibility)
         .child(star)
         .child(
             mono(tilde(&p.path), 12.0, DIM)
@@ -509,390 +835,292 @@ fn title_bar(
                 .flex_shrink(1.0)
                 .min_w(px(0.0)),
         )
-        .child(view().flex_1())
-        .child(label(facts.join(" · "), 12.0, MUTED).flex_none())
-        .child(remote)
 }
 
-fn status_letter(s: FileStatus) -> (&'static str, u32) {
-    match s {
-        FileStatus::Modified => ("M", AMBER),
-        FileStatus::Added => ("A", GREEN),
-        FileStatus::Deleted => ("D", RED),
-        FileStatus::Renamed => ("R", ACCENT),
-        FileStatus::Untracked => ("U", DIM),
-    }
-}
-
-fn aside(
-    project: Memo<Option<Project>>,
-    worktree: Signal<Option<PathBuf>>,
-    key: Memo<Option<WorktreeKey>>,
-    changes: Signal<Load<Rc<Changes>>>,
-    shown: Signal<Shown>,
-    (mrs, tab): (Memo<Rc<Vec<MergeRequest>>>, Signal<usize>),
-) -> View {
-    let worktrees = dynamic(move || {
-        let p = project.get()?;
-        let list = mrs.get();
-        let count = p.worktrees.len();
-        let rows: Vec<View> = p
-            .worktrees
-            .iter()
-            .map(|w| {
-                let mr = w.branch.as_deref().and_then(|b| of_branch(&list, b));
-                worktree_card(w, worktree, key, mr, tab)
-            })
-            .collect();
-        Some(
-            view()
-                .child(
-                    section(format!("Worktrees · {count}"))
-                        .pt(px(14.0))
-                        .px(px(16.0))
-                        .pb(px(6.0)),
-                )
-                .child(rows),
-        )
-    });
-    let files = dynamic(move || {
-        let list = match changes.get() {
-            Load::Loading => {
-                return view()
-                    .child(
-                        section("Changed files")
-                            .pt(px(18.0))
-                            .px(px(16.0))
-                            .pb(px(6.0)),
-                    )
-                    .child(label("Loading", 12.0, DIM).px(px(18.0)).py(px(6.0)));
-            }
-            Load::Failed(e) => {
-                return view()
-                    .child(
-                        section("Changed files")
-                            .pt(px(18.0))
-                            .px(px(16.0))
-                            .pb(px(6.0)),
-                    )
-                    .child(label(e, 12.0, RED).px(px(18.0)).py(px(6.0)));
-            }
-            Load::Ready(c) => c,
-        };
-        let count = list.files.len();
-        let empty = list
-            .files
-            .is_empty()
-            .then(|| label("No changes", 12.0, DIM).px(px(18.0)).py(px(6.0)));
-        let rows = file_list(list.clone(), shown);
-        view()
-            .flex_1()
-            .min_h(px(0.0))
-            .child(
-                section(format!("Changed files · {count}"))
-                    .pt(px(18.0))
-                    .px(px(16.0))
-                    .pb(px(6.0)),
-            )
-            .child(empty)
-            .child(rows)
-    });
-    view()
-        .w(px(240.0))
+/// Branches, the two special rows, then the history.
+fn middle(ctx: &Ctx, s: Screen) -> View {
+    let count = computed(move || s.rows.with(|r| r.len()));
+    let filter = view()
+        .h(px(40.0))
         .flex_none()
-        .bg(c(CHROME))
+        .flex_row()
+        .items_center()
+        .px(px(14.0))
+        .mb(px(6.0))
+        .border_b_1()
+        .border_color(hairline())
+        .child(filter_field(
+            s.branch_q,
+            s.fields[0],
+            move || {
+                format!(
+                    "Filter {} and merge requests",
+                    plural(count.get(), "branch", "branches")
+                )
+            },
+            "mod+1",
+            "branch-filter",
+        ));
+    view()
+        .w(px(MIDDLE_W))
+        .flex_none()
         .border_r_1()
         .border_color(hairline())
         .overflow_hidden()
-        .child(worktrees)
-        .child(view().flex_1().min_h(px(0.0)).child(files))
+        .child(
+            view()
+                .pb(px(6.0))
+                .border_b_1()
+                .border_color(hairline())
+                .child(filter)
+                .child(branch_list(ctx, s)),
+        )
+        .child(special_rows(s))
+        .child(history_header(s))
+        .child(history(ctx, s))
 }
 
-/// One worktree: its branch, folder, changes and sync. Pressing it selects it.
-fn worktree_card(
-    w: &Worktree,
-    worktree: Signal<Option<PathBuf>>,
-    key: Memo<Option<WorktreeKey>>,
-    mr: Option<&MergeRequest>,
-    tab: Signal<usize>,
-) -> View {
-    let mr = mr.map(|m| {
-        let path = w.path.clone();
-        mr_line(m, 12.0, true).pt(px(2.0)).on_press(move || {
-            worktree.set(Some(path.clone()));
-            tab.set(1);
+fn branch_list(ctx: &Ctx, s: Screen) -> View {
+    let off = ctx.forge_off;
+    let list = dynamic(move || {
+        let q = s.branch_q.get();
+        // The selected row's title is semibold: the list is drawn again.
+        s.current.with(|_| ());
+        let rows: Vec<BranchRow> = s
+            .rows
+            .with(|r| r.iter().filter(|r| r.matches(&q)).cloned().collect());
+        if rows.is_empty() {
+            return view().child(
+                label("No branch matches", 12.0, FAINT)
+                    .px(px(14.0))
+                    .py(px(6.0)),
+            );
+        }
+        view().child(rows.iter().map(|r| branch_row(s, r)).collect::<Vec<_>>())
+    });
+    // A server with no token: one calm line says why no merge request shows.
+    let note = dynamic(move || {
+        let host = s.project.with(|p| {
+            p.as_ref()
+                .and_then(|p| p.remote.as_ref().map(|r| r.host.clone()))
+        })?;
+        off.with(|o| o.contains(&host)).then(|| {
+            label(
+                format!("No token for {host}, so no merge requests"),
+                11.0,
+                FAINT,
+            )
+            .px(px(14.0))
+            .pt(px(4.0))
         })
     });
-    let path = w.path.clone();
-    let shown_path = w.path.clone();
-    let (state, color) = if w.merged {
-        ("Merged".to_owned(), AMBER)
-    } else if changed(&w.changes) > 0 {
-        (format!("{} changed", changed(&w.changes)), AMBER)
-    } else {
-        ("Clean".to_owned(), DIM)
-    };
-    let sync = match w.sync {
-        Some(s) => format!("↑{} ↓{}", s.ahead, s.behind),
-        None => "No upstream".to_owned(),
-    };
     view()
-        .mx(px(8.0))
-        .p(px(10.0))
-        .gap(px(4.0))
-        .rounded(px(8.0))
+        .child(scroll().max_h(px(BRANCHES_MAX_H)).child(list))
+        .child(note)
+}
+
+fn branch_row(s: Screen, r: &BranchRow) -> View {
+    let key = r.key.clone();
+    let selected = {
+        let key = key.clone();
+        move || s.current.with(|c| c.as_ref().is_some_and(|c| c.key == key))
+    };
+    let hovered = signal(false);
+    let title_color = if r.merged { DIM } else { FG3 };
+    let on = selected.clone();
+    let on2 = selected.clone();
+    let folder = r.folder.clone();
+    let number = r.mr.as_ref().map(MergeRequest::reference);
+    let second = r.mr.as_ref().map(|_| {
+        let branch = r.branch.clone().unwrap_or_default();
+        if r.merged {
+            format!("{branch} · merged")
+        } else {
+            branch
+        }
+    });
+    let second = second.or_else(|| r.merged.then(|| "merged".to_owned()));
+    let changes = (r.changed > 0).then(|| format!("{} changed", r.changed));
+    let badge_view = r.badge().map_or_else(
+        || {
+            view()
+                .size(px(14.0))
+                .flex_none()
+                .child(badge(Badge::Pipeline(None)))
+        },
+        |b| view().flex_none().child(badge(b)),
+    );
+    let line2 = second.map(|text| {
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .min_w(px(0.0))
+            .child(mono(text, 11.0, GREY).truncate().flex_1().min_w(px(0.0)))
+            .child(changes.clone().map(|t| label(t, 11.0, GREY).flex_none()))
+    });
+    // A row with one line keeps its count on that line.
+    let single_count = line2.is_none().then_some(changes).flatten();
+    view()
+        .flex_row()
+        .items_start()
+        .gap(px(9.0))
+        .py(px(7.0))
+        .px(px(8.0))
+        .mx(px(6.0))
+        .rounded(px(6.0))
+        .cursor(Cursor::Pointer)
+        .bg(move || if on() { ca(ACCENT, 0.16) } else { white_a(0.0) })
+        .hover(|st| st.bg(white_a(0.035)))
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .on_press(move || {
+            pick_row(s, key.clone());
+            s.active.set(0);
+        })
+        .child(badge_view.mt(px(1.0)))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w(px(0.0))
+                        .child(
+                            text(r.title())
+                                .text_size(px(12.0))
+                                .text_color(c(title_color))
+                                .font_weight(if untracked(&on2) {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .truncate()
+                                .flex_1()
+                                .min_w(px(0.0)),
+                        )
+                        .child(dynamic(move || {
+                            hovered.get().then(|| {
+                                let folder = folder.clone();
+                                view()
+                                    .flex_none()
+                                    .tooltip(tip(format!("Show in {}", file_manager())))
+                                    .on_press(move || show_folder(folder.clone()))
+                                    .child(icons::finder(12.0, c(DIM)))
+                            })
+                        }))
+                        .child(number.map(|n| mono(n, 11.0, DIM).flex_none()))
+                        .child(single_count.map(|t| label(t, 11.0, GREY).flex_none())),
+                )
+                .child(line2),
+        )
+}
+
+/// "Uncommitted changes" and "Whole branch vs main", in their own group.
+fn special_rows(s: Screen) -> View {
+    let uncommitted = dynamic(move || {
+        if !s.key.with(|k| k.as_ref().is_some_and(|k| k.is_worktree)) {
+            return None;
+        }
+        let count = match s.changes.get() {
+            Load::Ready(c) if c.files.is_empty() => "none".to_owned(),
+            Load::Ready(c) => plural(c.files.len(), "file", "files"),
+            _ => String::new(),
+        };
+        Some(special_row(
+            s,
+            Item::Uncommitted,
+            icons::pencil(12.0, c(DIM)).into_element(),
+            label("Uncommitted changes", 12.0, FG)
+                .font_weight(FontWeight::MEDIUM)
+                .into_element(),
+            count,
+        ))
+    });
+    let whole = dynamic(move || {
+        let Load::Ready(Some(b)) = s.base.get() else {
+            return None;
+        };
+        if b.commits == 0 {
+            return None;
+        }
+        Some(special_row(
+            s,
+            Item::Whole,
+            icons::worktree(12.0, c(DIM)).into_element(),
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(label("Whole branch vs", 12.0, FG).font_weight(FontWeight::MEDIUM))
+                .child(mono(b.name.clone(), 12.0, FG).font_weight(FontWeight::MEDIUM))
+                .into_element(),
+            plural(b.commits as usize, "commit", "commits"),
+        ))
+    });
+    // A branch that is not on this machine has neither row: no empty strip.
+    let any = computed(move || {
+        s.key.with(|k| k.as_ref().is_some_and(|k| k.is_worktree))
+            || matches!(s.base.get(), Load::Ready(Some(b)) if b.commits > 0)
+    });
+    view()
+        .py(move || px(if any.get() { 4.0 } else { 0.0 }))
+        .border_b_1()
+        .border_color(move || if any.get() { hairline() } else { white_a(0.0) })
+        .child(uncommitted)
+        .child(whole)
+}
+
+fn special_row(s: Screen, item: Item, icon: AnyElement, name: AnyElement, count: String) -> View {
+    let on = item.clone();
+    view()
+        .h(px(32.0))
+        .flex_row()
+        .items_center()
+        .gap(px(9.0))
+        .px(px(14.0))
         .cursor(Cursor::Pointer)
         .bg(move || {
-            if key.with(|k| k.as_ref().is_some_and(|k| k.path == shown_path)) {
-                ca(ACCENT, 0.16)
+            if s.shown.with(|i| i.as_ref() == Some(&on)) {
+                ca(ACCENT, 0.14)
             } else {
                 white_a(0.0)
             }
         })
-        .hover(|s| s.bg(white_a(0.04)))
-        .on_press(move || worktree.set(Some(path.clone())))
-        .child(
-            mono(
-                w.branch.clone().unwrap_or_else(|| "Detached HEAD".into()),
-                12.0,
-                FG,
-            )
-            .font_weight(FontWeight::SEMIBOLD)
-            .truncate(),
-        )
-        .child(mono(tilde(&w.path), 11.0, DIM).truncate())
-        .child(
-            view()
-                .flex_row()
-                .gap(px(10.0))
-                .child(label(state, 12.0, color))
-                .child(label(sync, 12.0, FG2)),
-        )
-        .child(mr)
+        .hover(|st| st.bg(white_a(0.035)))
+        .on_press(move || pick_item(s, item.clone()))
+        .child(icon)
+        .child(view().flex_1().min_w(px(0.0)).child(name))
+        .child(label(count, 12.0, GREY))
 }
 
-fn file_list(changes: Rc<Changes>, shown: Signal<Shown>) -> VirtualList {
-    let count = changes.files.len();
-    virtual_list(count, move |at| {
-        let i = at.index();
-        let Some(f) = changes.files.get(i) else {
-            return view();
-        };
-        let (letter, color) = status_letter(f.status);
-        let counts = match (f.added, f.deleted) {
-            (0, 0) => String::new(),
-            (0, d) => format!("−{d}"),
-            (a, 0) => format!("+{a}"),
-            (a, d) => format!("+{a} −{d}"),
-        };
-        let big = f.size_bytes > BIG;
-        let path = f.path.clone();
-        let selected = {
-            let path = path.clone();
-            move || {
-                shown.with(
-                    |s| matches!(s, Shown::Working(Some(x)) | Shown::BigFile(x) if *x == path),
-                )
-            }
-        };
-        view()
-            .mx(px(8.0))
-            .py(px(6.0))
-            .px(px(10.0))
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .rounded(px(6.0))
-            .cursor(Cursor::Pointer)
-            .bg(move || {
-                if selected() {
-                    white_a(0.06)
-                } else {
-                    white_a(0.0)
-                }
-            })
-            .hover(|s| s.bg(white_a(0.04)))
-            .on_press(move || {
-                shown.set(if big {
-                    Shown::BigFile(path.clone())
-                } else {
-                    Shown::Working(Some(path.clone()))
-                });
-            })
-            .child(
-                label(letter, 11.0, color)
-                    .font_weight(FontWeight::BOLD)
-                    .w(px(14.0)),
-            )
-            .child(label(f.path.clone(), 12.0, FG).truncate().flex_1())
-            .child(label(
-                if big {
-                    format_size(f.size_bytes)
-                } else {
-                    counts
-                },
-                11.0,
-                DIM,
-            ))
-    })
-    .estimated_item_size(px(28.0))
-    .flex_1()
-}
-
-/// A history row: a commit, with its day heading when it starts a day.
-struct Row {
-    day: Option<String>,
-    commit: usize,
-}
-
-fn history(
-    key: Memo<Option<WorktreeKey>>,
-    commits: Signal<Load<Rc<Vec<Commit>>>>,
-    shown: Signal<Shown>,
-    query: Signal<String>,
-    (refs, list_ref): (CommitRows, ElementRef),
-) -> View {
-    let found = computed(move || match commits.get() {
-        Load::Ready(all) => {
-            let q = query.get();
-            Some((visible(&all, &q), all.len()))
-        }
-        _ => None,
-    });
-    let list =
-        dynamic(move || {
-            let all = match commits.get() {
-                Load::Loading => {
-                    return Some(
-                        view()
-                            .p(px(14.0))
-                            .child(label("Loading history", 12.0, DIM)),
-                    );
-                }
-                Load::Failed(e) => return Some(view().p(px(14.0)).child(label(e, 12.0, RED))),
-                Load::Ready(c) => c,
-            };
-            if all.is_empty() {
-                return Some(view().p(px(14.0)).child(label("No commits yet", 12.0, DIM)));
-            }
-            let picked = found.get().map(|(v, _)| v).unwrap_or_default();
-            if picked.is_empty() {
-                return Some(
-                    view()
-                        .p(px(14.0))
-                        .child(label("No commit matches", 12.0, DIM)),
-                );
-            }
-            let commits = all;
-            let mut rows = Vec::new();
-            let mut last_day = String::new();
-            for i in picked {
-                let cm = &commits[i];
-                let day = day_label(cm.time);
-                let starts = day != last_day;
-                last_day.clone_from(&day);
-                rows.push(Row {
-                    day: starts.then_some(day),
-                    commit: i,
-                });
-            }
-            let rows = Rc::new(rows);
-            let count = rows.len();
-            let refs = refs.clone();
-            Some(
-                view().flex_1().min_h(px(0.0)).child(
-                    virtual_list(count, move |at| {
-                        let rows = rows.clone();
-                        let commits = commits.clone();
-                        let refs = refs.clone();
-                        dynamic(move || {
-                            let row = rows.get(at.index())?;
-                            let cm = &commits[row.commit];
-                            // Lets the arrow keys scroll to a row on screen.
-                            let handle = element_ref();
-                            refs.borrow_mut().insert(cm.sha.clone(), handle);
-                            let (refs, sha) = (refs.clone(), cm.sha.clone());
-                            cleanup(move || {
-                                let mut refs = refs.borrow_mut();
-                                if refs.get(&sha) == Some(&handle) {
-                                    refs.remove(&sha);
-                                }
-                            });
-                            Some(
-                                view()
-                                    .child(row.day.clone().map(|day| {
-                                        section(day).px(px(14.0)).pt(px(10.0)).pb(px(4.0))
-                                    }))
-                                    .element_ref(&handle)
-                                    .child(commit_row(cm, shown)),
-                            )
-                        })
-                    })
-                    .estimated_item_size(px(62.0))
-                    .element_ref(&list_ref)
-                    .flex_1(),
-                ),
-            )
-        });
+fn history_header(s: Screen) -> View {
     view()
-        .w(px(380.0))
+        .h(px(32.0))
         .flex_none()
-        .border_r_1()
-        .border_color(hairline())
-        .overflow_hidden()
-        .child(history_header(key, found, query))
-        .child(commit_search(query))
-        .child(view().flex_1().min_h(px(0.0)).child(list))
-}
-
-/// "History", the branch, and "N of M" while a search is on.
-fn history_header(
-    key: Memo<Option<WorktreeKey>>,
-    found: Memo<Option<(Vec<usize>, usize)>>,
-    query: Signal<String>,
-) -> View {
-    let branch = move || {
-        key.with(|k| {
-            k.as_ref()
-                .map(|k| k.branch.clone().unwrap_or_else(|| "Detached HEAD".into()))
-        })
-        .unwrap_or_default()
-    };
-    view()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
-        .h(px(41.0))
-        .flex_none()
+        .gap(px(10.0))
         .px(px(14.0))
         .border_b_1()
-        .border_color(hairline())
-        .child(label("History", 13.0, FG).font_weight(FontWeight::SEMIBOLD))
-        .child(
-            text(branch)
-                .font_family(MONO)
-                .text_size(px(12.0))
-                .text_color(c(DIM))
-                .truncate()
-                .flex_1()
-                .min_w(px(0.0)),
-        )
-        .child(
-            text(move || match found.get() {
-                Some((v, all)) if !query.with(|q| q.trim().is_empty()) => {
-                    format!("{} of {all}", v.len())
-                }
-                _ => String::new(),
-            })
-            .text_size(px(12.0))
-            .text_color(c(MUTED))
-            .flex_none(),
-        )
+        .border_color(white_a(0.05))
+        .child(section("History"))
+        .child(filter_field(
+            s.commit_q,
+            s.fields[1],
+            || "Filter commits".to_owned(),
+            "mod+2",
+            "commit-filter",
+        ))
 }
 
 /// Whether every word of `query` is in the commit's subject, scope, type,
 /// authors or sha, ignoring case.
-fn matches(cm: &Commit, query: &str) -> bool {
+fn commit_matches(cm: &Commit, query: &str) -> bool {
     let fields = [
         cm.subject.to_lowercase(),
         cm.scope.as_deref().unwrap_or_default().to_lowercase(),
@@ -906,441 +1134,711 @@ fn matches(cm: &Commit, query: &str) -> bool {
         .all(|word| fields.iter().any(|f| f.contains(word)))
 }
 
-/// The commits the search keeps, by index; all of them for an empty search.
-fn visible(all: &[Commit], query: &str) -> Vec<usize> {
+fn visible_commits(all: &[Commit], query: &str) -> Vec<usize> {
     all.iter()
         .enumerate()
-        .filter(|(_, cm)| matches(cm, query))
+        .filter(|(_, cm)| commit_matches(cm, query))
         .map(|(i, _)| i)
         .collect()
 }
 
-/// The search field over the history. The input fills the whole box, so a
-/// press anywhere in it gives the keyboard; the icon lets presses through.
-fn commit_search(query: Signal<String>) -> View {
-    let field = element_ref();
-    let escape = crate::keys::field_escape(query, field);
-    view()
-        .flex_none()
-        .px(px(10.0))
-        .py(px(8.0))
-        .border_b_1()
-        .border_color(hairline())
-        .child(
-            view()
-                .relative()
-                .h(px(28.0))
-                .border_1()
-                .border_color(white_a(0.10))
-                .rounded(px(7.0))
-                .bg(c(FIELD))
-                .test_id("commit-search-box")
-                .child(
-                    input()
-                        .element_ref(&field)
-                        .on_key_press(escape)
-                        .absolute()
-                        .top(px(0.0))
-                        .left(px(0.0))
-                        .right(px(0.0))
-                        .bottom(px(0.0))
-                        .pl(px(30.0))
-                        .pr(px(10.0))
-                        .text_size(px(13.0))
-                        .text_color(c(FG))
-                        .value(move || query.get())
-                        .placeholder("Search commits")
-                        .placeholder_color(rgb(MUTED).to_hsla())
-                        .test_id("commit-search")
-                        .on_change(move |t: &str| query.set(t.to_owned())),
-                )
-                .child(
-                    view()
-                        .absolute()
-                        .top(px(0.0))
-                        .bottom(px(0.0))
-                        .left(px(10.0))
-                        .justify_center()
-                        .pointer_events(PointerEvents::None)
-                        .child(icons::search(13.0, c(MUTED))),
-                ),
-        )
+/// A history row: a commit, with its day heading when it starts a day.
+struct HistoryRow {
+    day: Option<String>,
+    commit: usize,
 }
 
-/// A commit in the history: its subject, authors, age and short sha.
-fn commit_row(cm: &Commit, shown: Signal<Shown>) -> View {
+fn history(ctx: &Ctx, s: Screen) -> View {
+    let pictures = ctx.pictures;
+    let list = dynamic(move || {
+        let all = match s.commits.get() {
+            Load::Loading => return view(),
+            Load::Failed(e) => return calm(&e, if e == MISSING { DIM } else { RED }),
+            Load::Ready(c) => c,
+        };
+        if all.is_empty() {
+            return calm("No commits yet", DIM);
+        }
+        let picked = s.commit_q.with(|q| visible_commits(&all, q));
+        if picked.is_empty() {
+            return calm("No commit matches", DIM);
+        }
+        let mut rows = Vec::new();
+        let mut last_day = String::new();
+        for i in picked {
+            let day = day_label(all[i].time);
+            let starts = day != last_day;
+            last_day.clone_from(&day);
+            rows.push(HistoryRow {
+                day: starts.then_some(day),
+                commit: i,
+            });
+        }
+        let rows = Rc::new(rows);
+        let host = s.project.with(|p| {
+            p.as_ref()
+                .and_then(|p| p.remote.as_ref().map(|r| r.host.clone()))
+        });
+        let host = Rc::new(host);
+        view().flex_1().min_h(px(0.0)).child(
+            virtual_list(rows.len(), move |at| {
+                let (rows, all, host) = (rows.clone(), all.clone(), host.clone());
+                dynamic(move || {
+                    let row = rows.get(at.index())?;
+                    let cm = &all[row.commit];
+                    Some(
+                        view()
+                            .child(row.day.clone().map(|day| {
+                                label(day, 11.0, FAINT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .px(px(14.0))
+                                    .pt(px(6.0))
+                                    .pb(px(2.0))
+                            }))
+                            .child(commit_row(s, pictures, host.as_deref(), cm)),
+                    )
+                })
+            })
+            .estimated_item_size(px(28.0))
+            .element_ref(&s.history_list)
+            .flex_1(),
+        )
+    });
+    view().flex_1().min_h(px(0.0)).child(list)
+}
+
+fn calm(s: &str, color: u32) -> View {
+    view().p(px(14.0)).child(label(s.to_owned(), 12.0, color))
+}
+
+fn first_name(name: &str) -> String {
+    name.split([' ', ',']).next().unwrap_or(name).to_owned()
+}
+
+fn commit_row(
+    s: Screen,
+    pictures: crate::widgets::Pictures,
+    host: Option<&str>,
+    cm: &Commit,
+) -> View {
     let sha = cm.sha.clone();
-    let shown_sha = cm.sha.clone();
+    let on = Item::Commit(cm.sha.clone());
+    let kind = cm.kind.clone().unwrap_or_default();
+    let merge = cm.is_merge;
+    let name = cm.authors.first().cloned().unwrap_or_default();
+    let email = cm.emails.first().cloned().unwrap_or_default();
     view()
-        .gap(px(5.0))
-        .py(px(9.0))
+        .h(px(26.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
         .px(px(14.0))
         .border_b_1()
-        .border_color(white_a(0.05))
+        .border_color(white_a(0.04))
         .cursor(Cursor::Pointer)
         .bg(move || {
-            if shown.with(|s| matches!(s, Shown::Commit(x) if *x == shown_sha)) {
+            if s.shown.with(|i| i.as_ref() == Some(&on)) {
                 ca(ACCENT, 0.14)
             } else {
                 white_a(0.0)
             }
         })
-        .hover(|s| s.bg(white_a(0.04)))
-        .on_press(move || {
-            let next = if shown.with_untracked(|s| matches!(s, Shown::Commit(x) if *x == sha)) {
-                Shown::Working(None)
-            } else {
-                Shown::Commit(sha.clone())
-            };
-            shown.set(next);
+        .hover(|st| st.bg(white_a(0.035)))
+        .on_press(move || pick_item(s, Item::Commit(sha.clone())))
+        // Merges are grey and quiet, so the eye skips them.
+        .child(if merge {
+            label("merge", 11.0, DIM).w(px(40.0)).flex_none()
+        } else {
+            label(short_type(&kind), 11.0, tag_color(&kind))
+                .font_weight(FontWeight::SEMIBOLD)
+                .w(px(40.0))
+                .flex_none()
         })
-        .child(commit_line(
-            cm.kind.as_deref(),
-            cm.scope.as_deref(),
-            &cm.subject,
-        ))
+        .child(
+            label(cm.subject.clone(), 12.0, if merge { DIM } else { FG })
+                .font_weight(if merge {
+                    FontWeight::NORMAL
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .truncate()
+                .flex_1()
+                .min_w(px(0.0)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .gap(px(5.0))
+                .child(avatar(pictures, host, &name, &email, 16.0))
+                .child(label(first_name(&name), 12.0, DIM)),
+        )
+        .child(
+            label(ago_short(cm.time), 12.0, FAINT)
+                .w(px(28.0))
+                .flex_none()
+                .text_right(),
+        )
+}
+
+/// The middle of a long folder is cut: "packages/…/api/".
+fn short_dir(dir: &str) -> String {
+    let parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    if dir.chars().count() > 22 && parts.len() > 2 {
+        format!("{}/…/{}/", parts[0], parts[parts.len() - 1])
+    } else {
+        dir.to_owned()
+    }
+}
+
+fn status_letter(s: FileStatus) -> (&'static str, u32) {
+    match s {
+        FileStatus::Modified => ("M", AMBER),
+        FileStatus::Added | FileStatus::Untracked => ("A", GREEN),
+        FileStatus::Deleted => ("D", RED),
+        FileStatus::Renamed => ("R", ACCENT),
+    }
+}
+
+fn files_column(ctx: &Ctx, s: Screen) -> View {
+    let head = {
+        let ctx = ctx.clone();
+        dynamic(move || match s.shown.get() {
+            Some(Item::Commit(sha)) => commit_detail(&ctx, s, &sha),
+            Some(item) => {
+                let title = match item {
+                    Item::Whole => {
+                        let name = match s.base.get() {
+                            Load::Ready(Some(b)) => b.name,
+                            _ => String::new(),
+                        };
+                        format!("Whole branch vs {name}")
+                    }
+                    _ => "Uncommitted changes".to_owned(),
+                };
+                let count = match files_of(s) {
+                    Load::Ready(f) => plural(f.files.len(), "file", "files"),
+                    _ => String::new(),
+                };
+                view()
+                    .h(px(40.0))
+                    .flex_none()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(14.0))
+                    .border_b_1()
+                    .border_color(hairline())
+                    .child(label(title, 12.0, FG).font_weight(FontWeight::SEMIBOLD))
+                    .child(label(count, 11.0, DIM))
+            }
+            None => view()
+                .h(px(40.0))
+                .flex_none()
+                .border_b_1()
+                .border_color(hairline()),
+        })
+    };
+    let filter = view()
+        .h(px(32.0))
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .px(px(14.0))
+        .border_b_1()
+        .border_color(white_a(0.05))
+        .child(filter_field(
+            s.file_q,
+            s.fields[2],
+            || "Filter files".to_owned(),
+            "mod+3",
+            "file-filter",
+        ));
+    view()
+        .w(px(FILES_W))
+        .flex_none()
+        .border_r_1()
+        .border_color(hairline())
+        .overflow_hidden()
+        .child(head)
+        .child(filter)
+        .child(file_list(s))
+}
+
+/// The commit in full: type and scope, subject, message, authors, date.
+fn commit_detail(ctx: &Ctx, s: Screen, sha: &str) -> View {
+    let Load::Ready(list) = s.commits.get() else {
+        return view().h(px(40.0)).border_b_1().border_color(hairline());
+    };
+    let Some(cm) = list.iter().find(|c| c.sha == sha) else {
+        return view().h(px(40.0)).border_b_1().border_color(hairline());
+    };
+    let host = s.project.with(|p| {
+        p.as_ref()
+            .and_then(|p| p.remote.as_ref().map(|r| r.host.clone()))
+    });
+    let body = reflow(&cm.body);
+    let totals = match files_of(s) {
+        Load::Ready(f) => {
+            let (added, deleted) = f.files.iter().fold((0u32, 0u32), |(a, d), file| {
+                (a.saturating_add(file.added), d.saturating_add(file.deleted))
+            });
+            let mut t = plural(f.files.len(), "file", "files");
+            if added > 0 || deleted > 0 {
+                t.push_str(" ·");
+            }
+            if added > 0 {
+                let _ = write!(t, " +{added}");
+            }
+            if deleted > 0 {
+                let _ = write!(t, " −{deleted}");
+            }
+            t
+        }
+        _ => String::new(),
+    };
+    let kind = cm.kind.clone();
+    view()
+        .flex_none()
+        .pt(px(14.0))
+        .px(px(14.0))
+        .pb(px(12.0))
+        .gap(px(8.0))
+        .border_b_1()
+        .border_color(hairline())
+        .child((kind.is_some() || cm.scope.is_some()).then(|| {
+            let k = kind.clone().unwrap_or_default();
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .child(label(k.clone(), 11.0, tag_color(&k)).font_weight(FontWeight::SEMIBOLD))
+                .child(cm.scope.clone().map(|sc| label(sc, 12.0, DIM)))
+        }))
+        .child(
+            label(
+                capitalise(&cm.subject),
+                14.0,
+                if cm.is_merge { DIM } else { FG },
+            )
+            .font_weight(if cm.is_merge {
+                FontWeight::NORMAL
+            } else {
+                FontWeight(650)
+            })
+            .line_height(px(19.0)),
+        )
+        .child((!body.is_empty()).then(|| {
+            text(body)
+                .text_size(px(12.0))
+                .line_height(px(18.6))
+                .text_color(c(FG2))
+                .selectable(true)
+        }))
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(avatars(&cm.authors))
+                .child(faces(
+                    ctx.pictures,
+                    host.as_deref(),
+                    &cm.authors,
+                    &cm.emails,
+                ))
                 .child(
-                    label(
-                        format!("{} · {}", cm.authors.join(", "), ago_long(cm.time)),
-                        12.0,
-                        MUTED,
-                    )
-                    .truncate()
-                    .flex_1(),
-                )
-                .child(mono(cm.short_sha.clone(), 11.0, MUTED)),
+                    label(cm.authors.join(", "), 12.0, MUTED)
+                        .truncate()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(label(date_time(cm.time), 11.0, FAINT))
+                .child(mono(cm.short_sha.clone(), 11.0, FAINT).selectable(true))
+                .child(label(totals, 11.0, DIM)),
         )
 }
 
-/// The project's merge requests and which one the diff column shows.
-#[derive(Clone, Copy)]
-struct MrState {
-    mrs: Memo<Rc<Vec<MergeRequest>>>,
-    tab: Signal<usize>,
-    chosen: Signal<Option<u64>>,
-    kind: RemoteKind,
-    /// The diff's switches: 0 lines, 1 words, 2 characters; 0 split, 1 unified.
-    inline: Signal<usize>,
-    layout: Signal<usize>,
+/// The message as paragraphs: lines git wrapped are joined again, list
+/// items keep their own line, and co-author trailers go (the authors show them).
+fn reflow(body: &str) -> String {
+    let mut out = String::new();
+    for line in body.lines() {
+        let line = line.trim_end();
+        if line
+            .trim_start()
+            .to_lowercase()
+            .starts_with("co-authored-by:")
+        {
+            continue;
+        }
+        let item = line.trim_start().starts_with(['-', '*', '>'])
+            || line
+                .trim_start()
+                .split_once(". ")
+                .is_some_and(|(n, _)| n.parse::<u32>().is_ok());
+        if line.is_empty() {
+            out.push_str("\n\n");
+        } else if out.is_empty() || out.ends_with('\n') {
+            out.push_str(line);
+        } else if item {
+            out.push('\n');
+            out.push_str(line);
+        } else {
+            out.push(' ');
+            out.push_str(line.trim_start());
+        }
+    }
+    while out.contains("\n\n\n") {
+        out = out.replace("\n\n\n", "\n\n");
+    }
+    out.trim().to_owned()
 }
 
-/// The diff, and over it, when its tab is chosen, the merge request panel: the
-/// diff stays below with its scroll, and both keep the column's full width.
-fn diff_panel(
-    key: Memo<Option<WorktreeKey>>,
-    changes: Signal<Load<Rc<Changes>>>,
-    commits: Signal<Load<Rc<Vec<Commit>>>>,
-    shown: Signal<Shown>,
-    mr: MrState,
-) -> View {
-    let MrState {
-        mrs,
-        tab,
-        chosen,
-        kind,
-        inline,
-        layout,
-    } = mr;
-    let has_mrs = computed(move || mrs.with(|l| !l.is_empty()));
-    let mr_tab = computed(move || tab.get() == 1 && has_mrs.get());
-    let branch = computed(move || key.with(|k| k.as_ref().and_then(|k| k.branch.clone())));
-    let dref = component_ref::<DiffView>();
-    let extra = chosen_diff(key, shown);
-    // Scrolls to the chosen file once the DiffView shows the worktree's patch.
+fn capitalise(s: &str) -> String {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .map(|f| f.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// The files the filter keeps, by index.
+fn visible_files(files: &[ChangedFile], query: &str) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| q.is_empty() || f.path.to_lowercase().contains(&q))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The file the diff shows: the one picked, else the first the filter keeps.
+fn shown_file(s: Screen) -> Option<ChangedFile> {
+    let Load::Ready(files) = files_of(s) else {
+        return None;
+    };
+    let picked = s.file.get();
+    if let Some(f) = picked.and_then(|p| files.files.iter().find(|f| f.path == p)) {
+        return Some(f.clone());
+    }
+    let first = s
+        .file_q
+        .with(|q| visible_files(&files.files, q).first().copied());
+    first.map(|i| files.files[i].clone())
+}
+
+fn file_list(s: Screen) -> View {
+    let list = dynamic(move || {
+        let files = match files_of(s) {
+            Load::Loading => return view(),
+            Load::Failed(e) if e.is_empty() => return view(),
+            Load::Failed(e) => return calm(&e, RED),
+            Load::Ready(f) => f,
+        };
+        if files.files.is_empty() {
+            let text = match s.shown.get() {
+                Some(Item::Uncommitted) => "No uncommitted changes".to_owned(),
+                Some(Item::Whole) => "No changes on this branch".to_owned(),
+                _ => "This commit changes no files".to_owned(),
+            };
+            return calm(&text, DIM);
+        }
+        let picked = s.file_q.with(|q| visible_files(&files.files, q));
+        if picked.is_empty() {
+            return calm("No file matches", DIM);
+        }
+        let picked = Rc::new(picked);
+        let count = picked.len();
+        view().flex_1().min_h(px(0.0)).child(
+            virtual_list(count, move |at| {
+                let (files, picked) = (files.clone(), picked.clone());
+                dynamic(move || {
+                    let f = files.files.get(*picked.get(at.index())?)?;
+                    Some(file_row(s, f))
+                })
+            })
+            .estimated_item_size(px(30.0))
+            .flex_1(),
+        )
+    });
+    view().flex_1().min_h(px(0.0)).child(list)
+}
+
+fn file_row(s: Screen, f: &ChangedFile) -> View {
+    let (letter, color) = status_letter(f.status);
+    let (dir, name) = match f.path.rfind('/') {
+        Some(i) => (short_dir(&f.path[..=i]), f.path[i + 1..].to_owned()),
+        None => (String::new(), f.path.clone()),
+    };
+    let path = f.path.clone();
+    let on = f.path.clone();
+    let big = s.shown.with_untracked(|i| *i == Some(Item::Uncommitted)) && f.size_bytes > BIG;
+    view()
+        .h(px(30.0))
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(12.0))
+        .border_b_1()
+        .border_color(white_a(0.04))
+        .cursor(Cursor::Pointer)
+        .bg(move || {
+            if shown_file(s).is_some_and(|f| f.path == on) {
+                ca(ACCENT, 0.14)
+            } else {
+                white_a(0.0)
+            }
+        })
+        .hover(|st| st.bg(white_a(0.035)))
+        .tooltip(tip(f.path.clone()))
+        .on_press(move || {
+            s.file.set(Some(path.clone()));
+            s.active.set(2);
+        })
+        .child(
+            label(letter, 11.0, color)
+                .font_weight(FontWeight::BOLD)
+                .w(px(14.0))
+                .flex_none()
+                .text_center(),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .child(
+                    label(dir, 12.0, DIM)
+                        .truncate()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0),
+                )
+                .child(
+                    label(name, 12.0, FG)
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .min_w(px(0.0))
+                        .flex_shrink(0.001),
+                ),
+        )
+        .child(counts(f, big))
+}
+
+/// "+12 −9", only the counts that exist; a big file says its size.
+fn counts(f: &ChangedFile, big: bool) -> View {
+    let row = view().flex_row().flex_none().gap(px(5.0));
+    if big {
+        return row.child(label(format_size(f.size_bytes), 11.0, DIM));
+    }
+    row.child((f.added > 0).then(|| label(format!("+{}", f.added), 11.0, GREEN)))
+        .child((f.deleted > 0).then(|| label(format!("−{}", f.deleted), 11.0, RED)))
+}
+
+/// The diff of the shown file: from the patch, or read whole when big.
+fn file_diff(s: Screen) -> Signal<Load<Diff>> {
+    let diff = signal(Load::<Diff>::Loading);
+    let generation = Rc::new(Cell::new(0u64));
     effect(move || {
-        let Shown::Working(Some(path)) = shown.get() else {
+        let current = generation.get() + 1;
+        generation.set(current);
+        let files = files_of(s);
+        let Load::Ready(files) = files else {
+            if let Load::Failed(e) = files {
+                untracked(|| diff.set(Load::Failed(e)));
+            } else {
+                untracked(|| diff.set(Load::Loading));
+            }
             return;
         };
-        set_timeout(Duration::from_millis(30), move || {
-            if let Some(api) = dref.api::<DiffViewApi>() {
-                api.scroll_to_file(path.clone());
+        let Some(f) = shown_file(s) else {
+            untracked(|| diff.set(Load::Failed(String::new())));
+            return;
+        };
+        let uncommitted = s.shown.get() == Some(Item::Uncommitted);
+        if !(uncommitted && f.size_bytes > BIG) {
+            untracked(|| diff.set(Load::Ready(files.diff_of(&f.path))));
+            return;
+        }
+        let Some(folder) = s.key.with(|k| k.as_ref().map(|k| k.folder.clone())) else {
+            return;
+        };
+        let latest = generation.clone();
+        spawn(async move {
+            let loaded = blocking(move || data::big_file(&folder.join(&f.path), "File")).await;
+            if latest.get() == current {
+                diff.set(match loaded {
+                    Ok(d) => Load::Ready(d),
+                    Err(e) => Load::Failed(e.to_string()),
+                });
             }
         });
     });
-    let header = dynamic(move || (!mr_tab.get()).then(|| diff_header(changes, commits, shown)));
-    let body = diff_body(key, changes, extra, shown, dref, (inline, layout));
-    let tabs: &'static [&'static str] = if kind == RemoteKind::GitHub {
-        &["Changes", "Pull request"]
-    } else {
-        &["Changes", "Merge request"]
-    };
-    let overlay = dynamic(move || {
-        mr_tab.get().then(|| {
+    diff
+}
+
+/// What the diff column's body is: a patch, which a reload updates in place,
+/// or something drawn again on each change.
+#[derive(Clone, PartialEq)]
+enum Body {
+    Patch(Option<RowKey>, Option<Item>, Option<String>),
+    Other(u64),
+}
+
+fn diff_column(ctx: &Ctx, s: Screen) -> View {
+    let diff = file_diff(s);
+    let prefs = ctx.prefs;
+    let header = dynamic(move || {
+        let f = shown_file(s)?;
+        // The folder is cut before the file name.
+        let (dir, name) = match f.path.rfind('/') {
+            Some(i) => (short_dir(&f.path[..=i]), f.path[i + 1..].to_owned()),
+            None => (String::new(), f.path.clone()),
+        };
+        Some(
             view()
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .right(px(0.0))
-                .bottom(px(0.0))
-                .bg(c(BG))
-                .child(panel(&mrs.get(), chosen, branch.get().as_deref(), kind))
-        })
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .tooltip(tip(f.path.clone()))
+                .child(
+                    view()
+                        .flex_row()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0)
+                        .child(
+                            mono(dir, 12.0, FG)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .min_w(px(0.0))
+                                .flex_shrink(1.0),
+                        )
+                        .child(
+                            mono(name, 12.0, FG)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .min_w(px(0.0))
+                                .flex_shrink(0.001),
+                        ),
+                )
+                .child(
+                    (f.added > 0).then(|| label(format!("+{}", f.added), 12.0, GREEN).flex_none()),
+                )
+                .child(
+                    (f.deleted > 0)
+                        .then(|| label(format!("−{}", f.deleted), 12.0, RED).flex_none()),
+                ),
+        )
     });
+    let menu = s.menu;
+    let options = view()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(26.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .cursor(Cursor::Pointer)
+        .hover(|st| st.bg(white_a(0.06)))
+        .label("Diff options")
+        .test_id("diff-options")
+        .on_press(move || menu.update(|m| *m = !*m))
+        .child(icons::sliders(15.0, c(DIM)))
+        .child(
+            text(move || prefs.with(|p| p.diff.summary()))
+                .text_size(px(12.0))
+                .text_color(c(DIM)),
+        )
+        .child(crate::widgets::small_key("alt+mod+d"));
     view()
         .flex_1()
         .min_w(px(0.0))
         .overflow_hidden()
         .child(
             view()
+                .h(px(40.0))
+                .flex_none()
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
-                .h(px(41.0))
-                .flex_none()
-                .px(px(16.0))
+                .px(px(14.0))
                 .border_b_1()
                 .border_color(hairline())
-                .child(dynamic(move || has_mrs.get().then(|| pill_switch(tabs, tab, 22.0, 12.0))))
-                .child(header)
-                .child(dynamic(move || {
-                    if mr_tab.get() {
-                        return None;
-                    }
-                    // The switches only change the DiffView, not plain lines.
-                    let plain = match shown.get() {
-                        Shown::BigFile(_) => true,
-                        Shown::Commit(_) => matches!(extra.get(), Load::Ready(Diff::Big(_))),
-                        Shown::Working(_) => matches!(changes.get(), Load::Ready(c) if matches!(c.diff, Diff::Big(_))),
-                    };
-                    (!plain).then(|| {
-                        view()
-                            .flex_row()
-                            .flex_none()
-                            .gap(px(10.0))
-                            .child(pill_switch(&["Lines", "Words", "Characters"], inline, 22.0, 12.0))
-                            .child(pill_switch(&["Split", "Unified"], layout, 22.0, 12.0))
-                    })
-                })),
+                .child(view().flex_1().min_w(px(0.0)).child(header))
+                .child(options),
         )
-        .child(
-            view()
-                .flex_1()
-                .min_h(px(0.0))
-                .relative()
-                .child(body)
-                .child(overlay),
-        )
+        .child(diff_body(ctx, s, diff))
 }
 
-/// The diff itself: the `DiffView`, plain lines, or a message.
-fn diff_body(
-    key: Memo<Option<WorktreeKey>>,
-    changes: Signal<Load<Rc<Changes>>>,
-    extra: Signal<Load<Diff>>,
-    shown: Signal<Shown>,
-    dref: ComponentRef<DiffView>,
-    (inline, layout): (Signal<usize>, Signal<usize>),
-) -> AnyElement {
-    // Always `Ready`: `Load` makes every new value count as a change.
-    let content = computed(move || {
-        Load::Ready(match shown.get() {
-            Shown::Working(_) => match changes.get() {
-                Load::Loading => Err(("Loading changes".to_owned(), DIM)),
-                Load::Failed(e) => Err((e, RED)),
-                Load::Ready(c) if c.files.is_empty() => {
-                    Err(("No changes in this worktree".to_owned(), DIM))
-                }
-                Load::Ready(c) => Ok(c.diff.clone()),
-            },
-            _ => match extra.get() {
-                Load::Loading => Err(("Loading diff".to_owned(), DIM)),
-                Load::Failed(e) => Err((e, RED)),
-                Load::Ready(d) => Ok(d),
-            },
-        })
-    });
-    // The patch on screen. A reload of the same diff only changes this text,
+fn diff_body(ctx: &Ctx, s: Screen, diff: Signal<Load<Diff>>) -> AnyElement {
+    let prefs = ctx.prefs;
+    // The patch on screen. A reload of the same file only changes this text,
     // so the DiffView stays and keeps its scroll position.
     let patch = signal(None::<SharedString>);
     let others = Rc::new(Cell::new(0u64));
     let body_key = computed(move || {
-        let worktree = key.with(|k| k.as_ref().map(|k| k.path.clone()));
-        content.with(|d| {
-            if let Load::Ready(Ok(Diff::Patch(text))) = d {
-                let text = SharedString::from(text.clone());
-                untracked(|| patch.set(Some(text)));
-                let commit = shown.with(|s| match s {
-                    Shown::Commit(sha) => Some(sha.clone()),
-                    _ => None,
-                });
-                Body::Patch(worktree, commit)
-            } else {
-                // Anything else is drawn again each time.
-                others.set(others.get() + 1);
-                Body::Other(others.get())
-            }
-        })
+        let ready = diff.with(|d| match d {
+            Load::Ready(Diff::Patch(text)) => Some(SharedString::from(text.clone())),
+            _ => None,
+        });
+        if let Some(text) = ready {
+            untracked(|| patch.set(Some(text)));
+            let row = s.key.with(|k| k.as_ref().map(|k| k.row.clone()));
+            let file = untracked(|| shown_file(s).map(|f| f.path));
+            Body::Patch(row, s.shown.get(), file)
+        } else {
+            others.set(others.get() + 1);
+            Body::Other(others.get())
+        }
     });
     dynamic(move || {
-        let diff = match body_key.get() {
+        let shown = match body_key.get() {
             Body::Patch(..) => None,
-            Body::Other(_) => match untracked(|| content.get()) {
-                Load::Ready(d) => Some(d),
-                Load::Loading | Load::Failed(_) => None,
-            },
+            Body::Other(_) => Some(untracked(|| diff.get())),
         };
-        match diff {
-            Some(Err((e, color))) => message(&e, color),
-            Some(Ok(Diff::Failed(e))) => message(&e, RED),
-            Some(Ok(Diff::Binary(size))) => {
+        match shown {
+            Some(Load::Failed(e)) if !e.is_empty() => message(&e, RED),
+            Some(Load::Loading | Load::Failed(_)) => view().flex_1(),
+            Some(Load::Ready(Diff::Failed(e))) => message(&e, RED),
+            Some(Load::Ready(Diff::Binary(size))) => {
                 message(&format!("Binary file · {}", format_size(size)), DIM)
             }
-            Some(Ok(Diff::Big(big))) => big_view(big),
-            Some(Ok(Diff::Patch(_))) | None => view().flex_1().min_h(px(0.0)).child(
+            Some(Load::Ready(Diff::Big(big))) => big_view(big),
+            Some(Load::Ready(Diff::Patch(_))) | None => view().flex_1().min_h(px(0.0)).child(
                 diff_view()
-                    .component_ref(&dref)
                     .patch(move || patch.get())
-                    .inline(move || match inline.get() {
+                    .inline(move || match prefs.with(|p| p.diff.highlight) {
                         0 => DiffInline::None,
                         1 => DiffInline::Word,
                         _ => DiffInline::Char,
                     })
                     .layout(move || {
-                        if layout.get() == 0 {
+                        if prefs.with(|p| p.diff.side_by_side) {
                             DiffLayout::Split
                         } else {
                             DiffLayout::Unified
                         }
                     })
+                    .ignore_whitespace(move || prefs.with(|p| p.diff.hide_whitespace))
+                    .soft_wrap(move || prefs.with(|p| p.diff.wrap))
+                    .expand_all(move || prefs.with(|p| p.diff.whole_file))
                     .font_size(Points(12.0))
+                    .line_height(Points(18.0))
                     .classes(diff_classes())
                     .flex_1(),
             ),
         }
     })
-}
-
-/// What the diff panel's body is: a patch of one worktree or commit, which a
-/// reload updates in place, or something drawn again on each change.
-#[derive(Clone, PartialEq)]
-enum Body {
-    Patch(Option<PathBuf>, Option<String>),
-    Other(u64),
-}
-
-/// The diff of a commit or of a big file, loaded when chosen.
-fn chosen_diff(key: Memo<Option<WorktreeKey>>, shown: Signal<Shown>) -> Signal<Load<Diff>> {
-    let extra = signal(Load::<Diff>::Loading);
-    // A slow diff must not replace the one chosen after it.
-    let generation = Rc::new(Cell::new(0u64));
-    effect(move || {
-        let s = shown.get();
-        let current = generation.get() + 1;
-        generation.set(current);
-        let Some(k) = untracked(|| key.get()) else {
-            return;
-        };
-        let target = match s {
-            Shown::Working(_) => return,
-            Shown::Commit(sha) => Err(sha),
-            Shown::BigFile(file) => Ok(k.path.join(file)),
-        };
-        extra.set(Load::Loading);
-        let path = k.path.clone();
-        let latest = generation.clone();
-        spawn(async move {
-            let loaded = blocking(move || match target {
-                Err(sha) => data::load_commit_diff(&path, &sha),
-                Ok(file) => data::big_file(&file, "File"),
-            })
-            .await;
-            if latest.get() != current {
-                return;
-            }
-            extra.set(match loaded {
-                Ok(d) => Load::Ready(d),
-                Err(e) => Load::Failed(e.to_string()),
-            });
-        });
-    });
-    extra
-}
-
-/// The diff's title: the commit, the file, or the count of changed files.
-fn diff_header(
-    changes: Signal<Load<Rc<Changes>>>,
-    commits: Signal<Load<Rc<Vec<Commit>>>>,
-    shown: Signal<Shown>,
-) -> AnyElement {
-    dynamic(move || {
-        let row = view()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .flex_1()
-            .min_w(px(0.0));
-        match shown.get() {
-            Shown::Commit(sha) => {
-                let Load::Ready(list) = commits.get() else {
-                    return row;
-                };
-                let Some(cm) = list.iter().find(|c| c.sha == sha).cloned() else {
-                    return row;
-                };
-                row.child(mono(cm.short_sha.clone(), 12.0, MUTED).flex_none())
-                    .child(
-                        label(cm.subject.clone(), 12.0, FG)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .min_w(px(0.0))
-                            .flex_shrink(1.0),
-                    )
-                    .child(
-                        outline_button("Show changes", move || {
-                            shown.set(Shown::Working(None));
-                        })
-                        .flex_none(),
-                    )
-            }
-            Shown::Working(Some(path)) | Shown::BigFile(path) => {
-                let Load::Ready(c) = changes.get() else {
-                    return row;
-                };
-                let Some(f) = c.files.iter().find(|f| f.path == path).cloned() else {
-                    return row;
-                };
-                file_header(row, &f)
-            }
-            Shown::Working(None) => {
-                let Load::Ready(c) = changes.get() else {
-                    return row;
-                };
-                let (a, d) = c.files.iter().fold((0u32, 0u32), |(a, d), f| {
-                    (a.saturating_add(f.added), d.saturating_add(f.deleted))
-                });
-                row.child(
-                    label(
-                        plural(c.files.len(), "changed file", "changed files"),
-                        12.0,
-                        FG,
-                    )
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .min_w(px(0.0))
-                    .truncate(),
-                )
-                .child((a > 0).then(|| label(format!("+{a}"), 12.0, GREEN).flex_none()))
-                .child((d > 0).then(|| label(format!("−{d}"), 12.0, RED).flex_none()))
-            }
-        }
-    })
-}
-
-fn file_header(row: View, f: &ChangedFile) -> View {
-    row.child(
-        mono(f.path.clone(), 12.0, FG)
-            .font_weight(FontWeight::SEMIBOLD)
-            .truncate()
-            .min_w(px(0.0))
-            .flex_shrink(1.0),
-    )
-    .child((f.added > 0).then(|| label(format!("+{}", f.added), 12.0, GREEN).flex_none()))
-    .child((f.deleted > 0).then(|| label(format!("−{}", f.deleted), 12.0, RED).flex_none()))
 }
 
 fn message(s: &str, color: u32) -> View {
@@ -1408,149 +1906,218 @@ fn big_view(big: Arc<Big>) -> View {
         .child(list)
 }
 
-/// The mockup's hunk headers: a faint accent wash, muted text.
+/// Hunk headers: a faint accent wash, muted text.
 fn diff_classes() -> DiffViewClasses {
     let mut classes = DiffViewClasses::default();
-    classes.separator = Some("bg-primary/10 text-muted-foreground".into());
+    classes.separator = Some("bg-primary/7 text-muted-foreground".into());
     classes.file_header = Some("bg-secondary".into());
     classes
 }
 
-/// The history rows on screen, by commit sha.
-type CommitRows = Rc<RefCell<HashMap<String, ElementRef>>>;
-
-struct Keys {
-    project: Memo<Option<Project>>,
-    worktree: Signal<Option<PathBuf>>,
-    key: Memo<Option<WorktreeKey>>,
-    commits: Signal<Load<Rc<Vec<Commit>>>>,
-    shown: Signal<Shown>,
-    state: MrState,
-    rows: CommitRows,
-    history_list: ElementRef,
-    query: Signal<String>,
+/// What the arrow keys walk in the history: the special rows, then the commits.
+fn history_items(s: Screen) -> Vec<Item> {
+    let mut out = Vec::new();
+    if s.key
+        .with_untracked(|k| k.as_ref().is_some_and(|k| k.is_worktree))
+    {
+        out.push(Item::Uncommitted);
+    }
+    if matches!(s.base.get_untracked(), Load::Ready(Some(b)) if b.commits > 0) {
+        out.push(Item::Whole);
+    }
+    if let Load::Ready(all) = s.commits.get_untracked() {
+        let q = s.commit_q.get_untracked();
+        out.extend(
+            visible_commits(&all, &q)
+                .into_iter()
+                .map(|i| Item::Commit(all[i].sha.clone())),
+        );
+    }
+    out
 }
 
-/// The project screen's keys. The arrows and Escape wait while a text field
-/// has the keyboard; a focused diff keeps its own arrow keys.
-fn bind_keys(ctx: &Ctx, k: Keys) {
+/// The next position in a list of `len`, from `at`.
+fn step(at: Option<usize>, len: usize, down: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match at {
+        Some(i) if down => (i + 1).min(len - 1),
+        Some(i) => i.saturating_sub(1),
+        None => 0,
+    })
+}
+
+fn move_in_list(s: Screen, down: bool) {
+    match s.active.get_untracked() {
+        0 => {
+            let q = s.branch_q.get_untracked();
+            let keys: Vec<RowKey> = s.rows.with_untracked(|r| {
+                r.iter()
+                    .filter(|r| r.matches(&q))
+                    .map(|r| r.key.clone())
+                    .collect()
+            });
+            let at = s.current.with_untracked(|c| {
+                c.as_ref()
+                    .and_then(|c| keys.iter().position(|k| *k == c.key))
+            });
+            if let Some(next) = step(at, keys.len(), down) {
+                pick_row(s, keys[next].clone());
+            }
+        }
+        2 => {
+            let Load::Ready(files) = files_of(s) else {
+                return;
+            };
+            let picked = s.file_q.with_untracked(|q| visible_files(&files.files, q));
+            let current = untracked(|| shown_file(s)).map(|f| f.path);
+            let at = picked
+                .iter()
+                .position(|&i| Some(&files.files[i].path) == current.as_ref());
+            if let Some(next) = step(at, picked.len(), down) {
+                s.file.set(Some(files.files[picked[next]].path.clone()));
+            }
+        }
+        _ => {
+            let items = history_items(s);
+            let shown = s.shown.get_untracked();
+            let at = items.iter().position(|i| Some(i) == shown.as_ref());
+            let Some(next) = step(at, items.len(), down) else {
+                return;
+            };
+            let item = items[next].clone();
+            if let Item::Commit(sha) = &item
+                && let Load::Ready(all) = s.commits.get_untracked()
+            {
+                let q = s.commit_q.get_untracked();
+                let pos = visible_commits(&all, &q)
+                    .iter()
+                    .position(|&i| all[i].sha == *sha);
+                if let Some(pos) = pos {
+                    s.history_list.scroll_to_index(
+                        u32::try_from(pos).unwrap_or(u32::MAX),
+                        percentage(0.5),
+                        Points(0.0),
+                        false,
+                    );
+                }
+            }
+            batch(|| {
+                s.item.set(Some(item));
+                s.file.set(None);
+            });
+        }
+    }
+}
+
+/// The project screen's keys.
+fn bind_keys(ctx: &Ctx, s: Screen) {
+    let always = KeyOptions {
+        when: nsh_core::keymap::When::Always,
+        ..KeyOptions::default()
+    };
     let not_editing = KeyOptions {
         when: nsh_core::keymap::When::NotEditing,
         ..KeyOptions::default()
     };
-    let open = ctx.open;
-    on_key_with("escape", not_editing, move |_| {
-        if !crate::keys::escape_was_for_a_field() {
-            open.set(None);
-        }
-    });
-    let Keys {
-        project,
-        worktree,
-        key,
-        commits,
-        shown,
-        state,
-        rows,
-        history_list,
-        query,
-    } = k;
-    let step = Rc::new(move |down: bool| {
-        let Load::Ready(all) = commits.get_untracked() else {
-            return;
-        };
-        // The arrows walk the commits the search keeps.
-        let list: Vec<&Commit> =
-            query.with_untracked(|q| visible(&all, q).into_iter().map(|i| &all[i]).collect());
-        if list.is_empty() {
-            return;
-        }
-        let at = shown.with_untracked(|s| match s {
-            Shown::Commit(sha) => list.iter().position(|c| c.sha == *sha),
-            _ => None,
+    for (i, keys) in ["mod+1", "mod+2", "mod+3"].into_iter().enumerate() {
+        on_key_with(keys, always, move |_| {
+            s.active.set(i);
+            s.fields[i].focus();
+            s.fields[i].select_all();
         });
-        let next = match at {
-            Some(i) if down => (i + 1).min(list.len() - 1),
-            Some(i) => i.saturating_sub(1),
-            None => 0,
-        };
-        let sha = list[next].sha.clone();
-        shown.set(Shown::Commit(sha.clone()));
-        let row = rows.borrow().get(&sha).copied();
-        match row {
-            Some(row) => {
-                let mut options = RevealOptions::default();
-                options.vertical = ScrollAlignment::Nearest;
-                options.animated = false;
-                row.reveal(options);
-            }
-            None => history_list.scroll_to_index(
-                u32::try_from(next).unwrap_or(u32::MAX),
-                percentage(0.5),
-                Points(0.0),
-                false,
-            ),
-        }
-    });
+    }
     let repeat = KeyOptions {
         repeat: true,
-        ..not_editing
+        ..always
     };
-    let up = step.clone();
-    on_key_with("down", repeat, move |_| step(true));
-    on_key_with("up", repeat, move |_| up(false));
-    let MrState {
-        mrs,
-        tab,
-        inline,
-        layout,
-        ..
-    } = state;
-    on_key("shift+mod+d", move |_| layout.update(|l| *l = 1 - *l));
-    on_key("mod+l", move |_| inline.update(|i| *i = (*i + 1) % 3));
-    on_key("shift+mod+l", move |_| inline.update(|i| *i = (*i + 2) % 3));
-    on_key("shift+mod+m", move |_| {
-        if mrs.with_untracked(|l| !l.is_empty()) {
-            tab.update(|t| *t = 1 - *t);
-        }
-    });
-    on_key("shift+mod+w", move |_| {
-        let Some(p) = project.get_untracked() else {
+    on_key_with("down", repeat, move |_| move_in_list(s, true));
+    on_key_with("up", repeat, move |_| move_in_list(s, false));
+    on_key_with("escape", not_editing, move |_| {
+        if crate::keys::escape_was_for_a_field() {
             return;
-        };
-        let current = key.with_untracked(|k| k.as_ref().map(|k| k.path.clone()));
-        let at = p
-            .worktrees
-            .iter()
-            .position(|w| Some(&w.path) == current.as_ref());
-        let next = at.map_or(0, |i| (i + 1) % p.worktrees.len().max(1));
-        if let Some(w) = p.worktrees.get(next) {
-            worktree.set(Some(w.path.clone()));
+        }
+        if s.menu.get_untracked() {
+            s.menu.set(false);
+        } else if s.panel.get_untracked() {
+            s.panel.set(false);
         }
     });
-    let ctx = ctx.clone();
-    on_key("mod+o", move |_| open_online(&ctx, project, key, state));
+    on_key("shift+mod+m", move |_| toggle_panel(s));
+    on_key("shift+mod+f", move |_| {
+        if let Some(r) = s.current.get_untracked() {
+            show_folder(r.folder);
+        }
+    });
+    {
+        let ctx = ctx.clone();
+        on_key("mod+i", move |_| {
+            if let Some(found) = untracked(|| issue_of(&ctx, s)) {
+                open_in_browser(found.url);
+            }
+        });
+    }
+    on_key("alt+mod+d", move |_| s.menu.update(|m| *m = !*m));
+    {
+        let ctx = ctx.clone();
+        on_key("shift+mod+d", move |_| {
+            ctx.edit_prefs(|p| p.diff.side_by_side = !p.diff.side_by_side);
+        });
+    }
+    on_key("mod+o", move |_| {
+        let mr = s.current.get_untracked().and_then(|r| r.mr.map(|m| m.url));
+        let project = s
+            .project
+            .get_untracked()
+            .and_then(|p| p.remote.map(|r| r.web_url));
+        if let Some(url) = mr.or(project) {
+            open_in_browser(url);
+        }
+    });
+    let _ = (s.id, s.mrs, RemoteKind::GitLab);
 }
 
-/// `mod+o`: on the merge request tab, the one on show, as its button opens;
-/// else the worktree's merge request, or the project.
-fn open_online(
-    ctx: &Ctx,
-    project: Memo<Option<Project>>,
-    key: Memo<Option<WorktreeKey>>,
-    state: MrState,
-) {
-    let Some(p) = project.get_untracked() else {
-        return;
-    };
-    let branch = key.with_untracked(|k| k.as_ref().and_then(|k| k.branch.clone()));
-    let picked = (state.tab.get_untracked() == 1).then(|| {
-        state.mrs.with_untracked(|l| {
-            shown_mr(l, state.chosen.get_untracked(), branch.as_deref()).map(|m| m.url.clone())
-        })
-    });
-    match picked.flatten() {
-        Some(url) => open_in_browser(url),
-        None => crate::keys::open_online(ctx, &p, branch.as_deref()),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_folders_are_cut_in_the_middle() {
+        assert_eq!(short_dir("src/search/"), "src/search/");
+        assert_eq!(
+            short_dir("packages/storefront/src/features/api/"),
+            "packages/…/api/"
+        );
+        assert_eq!(
+            short_dir("a-very-long-folder-name/x/"),
+            "a-very-long-folder-name/x/"
+        );
+    }
+
+    #[test]
+    fn arrows_stop_at_the_ends() {
+        assert_eq!(step(None, 3, true), Some(0));
+        assert_eq!(step(Some(2), 3, true), Some(2));
+        assert_eq!(step(Some(0), 3, false), Some(0));
+        assert_eq!(step(Some(1), 3, false), Some(0));
+        assert_eq!(step(None, 0, true), None);
+    }
+
+    #[test]
+    fn first_names_and_capitals() {
+        assert_eq!(first_name("Ann Author"), "Ann");
+        assert_eq!(first_name("Ann Author, Bea Builder"), "Ann");
+        assert_eq!(capitalise("suggest products"), "Suggest products");
+        assert_eq!(capitalise(""), "");
+    }
+
+    #[test]
+    fn messages_are_joined_into_paragraphs() {
+        let body = "Show up to eight products. The list asks\nthe API once.\n\n- one\n- two\n\nRefs SHOP-142\n\nCo-Authored-By: Bea <b@x>";
+        assert_eq!(
+            reflow(body),
+            "Show up to eight products. The list asks the API once.\n\n- one\n- two\n\nRefs SHOP-142"
+        );
     }
 }

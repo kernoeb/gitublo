@@ -2,8 +2,15 @@
 
 use nsh_core::prelude::*;
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use gitublo_core::PipelineStatus;
+use nsh_core::element::input;
+
 use crate::style::{
-    ACCENT, BG, DIM, FG, MONO, MUTED, c, ca, monogram, project_color, tag_color, white_a,
+    ACCENT, BG, DIM, FAINT, FG, GREEN, MERGED, MONO, RED, c, ca, monogram, person_color,
+    project_color, white_a,
 };
 
 pub fn label(s: impl Into<SharedString>, size: f32, color: u32) -> Text {
@@ -21,36 +28,6 @@ pub fn dot(size: f32, color: AdaptiveColor) -> View {
 /// Section heading in a sidebar: "Views", "Worktrees · 3".
 pub fn section(s: impl Into<SharedString>) -> Text {
     label(s, 11.0, DIM).font_weight(FontWeight::SEMIBOLD)
-}
-
-/// The conventional-commit type, filled with its colour.
-pub fn tag(kind: &str) -> View {
-    view()
-        .flex_none()
-        .px(px(7.0))
-        .py(px(1.0))
-        .rounded(px(5.0))
-        .bg(c(tag_color(kind)))
-        .child(label(kind.to_owned(), 11.0, 0xff_ff_ff).font_weight(FontWeight::SEMIBOLD))
-}
-
-/// Tag, scope and bold subject on one line; the subject is cut first.
-pub fn commit_line(kind: Option<&str>, scope: Option<&str>, subject: &str) -> View {
-    view()
-        .flex_row()
-        .items_center()
-        .gap(px(7.0))
-        .min_w(px(0.0))
-        .flex_1()
-        .child(kind.map(tag))
-        .child(scope.map(|s| label(s.to_owned(), 13.0, MUTED).flex_none()))
-        .child(
-            label(subject.to_owned(), 13.0, FG)
-                .font_weight(FontWeight::SEMIBOLD)
-                .truncate()
-                .flex_1()
-                .min_w(px(0.0)),
-        )
 }
 
 /// A project's monogram tile.
@@ -77,90 +54,6 @@ pub fn tile(name: &str, size: f32) -> View {
         )
 }
 
-/// A row of options with a hairline around it; the chosen one is tinted.
-pub fn pill_switch(
-    options: &'static [&'static str],
-    chosen: Signal<usize>,
-    height: f32,
-    size: f32,
-) -> View {
-    view()
-        .flex_row()
-        .flex_none()
-        .gap(px(2.0))
-        .p(px(2.0))
-        .border_1()
-        .border_color(white_a(0.12))
-        .rounded(px(height / 3.0 + 2.0))
-        .window_drag(false)
-        .child(options.iter().enumerate().map(move |(i, name)| {
-            view()
-                .h(px(height))
-                .px(px(if size < 13.0 { 10.0 } else { 12.0 }))
-                .items_center()
-                .justify_center()
-                .rounded(px(height / 3.0))
-                .cursor(Cursor::Pointer)
-                .bg(move || {
-                    if chosen.get() == i {
-                        ca(ACCENT, 0.18)
-                    } else {
-                        white_a(0.0)
-                    }
-                })
-                .hover(|s| s.bg(white_a(0.05)))
-                .on_press(move || chosen.set(i))
-                .child(
-                    text(*name)
-                        .text_size(px(size))
-                        .text_color(move || c(if chosen.get() == i { FG } else { MUTED })),
-                )
-        }))
-}
-
-/// A quiet bordered button.
-pub fn outline_button(s: impl Into<SharedString>, on_press: impl Fn() + 'static) -> View {
-    view()
-        .flex_none()
-        .h(px(26.0))
-        .px(px(10.0))
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(white_a(0.12))
-        .rounded(px(6.0))
-        .cursor(Cursor::Pointer)
-        .window_drag(false)
-        .hover(|s| s.bg(white_a(0.05)))
-        .on_press(on_press)
-        .child(label(s, 12.0, FG))
-}
-
-/// Initials on a colour per person, overlapping like the mockup's avatars.
-pub fn avatars(names: &[String]) -> View {
-    view()
-        .flex_row()
-        .flex_none()
-        .child(names.iter().take(3).enumerate().map(|(i, name)| {
-            let initial: String = name.chars().take(1).collect();
-            let color = if name.starts_with("Claude") {
-                0xc4_73_4a
-            } else {
-                0x55_60_7a
-            };
-            view()
-                .size(px(18.0))
-                .rounded(px(9.0))
-                .bg(c(color))
-                .border_1()
-                .border_color(c(BG))
-                .ml(px(if i == 0 { 0.0 } else { -5.0 }))
-                .items_center()
-                .justify_center()
-                .child(label(initial.to_uppercase(), 9.0, 0xff_ff_ff).font_weight(FontWeight::BOLD))
-        }))
-}
-
 /// A shortcut as a small key cap: "⌘O" on macOS, "Ctrl+O" elsewhere.
 pub fn key_cap(keys: &str) -> Text {
     text(key_label(keys))
@@ -173,29 +66,199 @@ pub fn key_cap(keys: &str) -> Text {
         .border_color(white_a(0.10))
 }
 
-/// An `outline_button` with its shortcut at the right. A long title is cut,
-/// never the key.
-pub fn key_button(s: impl Into<SharedString>, keys: &str, on_press: impl Fn() + 'static) -> View {
+/// A smaller key cap, inside filter fields: "⌘1".
+pub fn small_key(keys: &str) -> Text {
+    text(key_label(keys))
+        .flex_none()
+        .text_size(px(10.0))
+        .line_height(px(15.0))
+        .text_color(c(FAINT))
+        .px(px(4.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(white_a(0.10))
+}
+
+/// A hint shown above an element while the pointer rests on it.
+pub fn tip(s: impl Into<SharedString>) -> AnyElement {
     view()
-        .flex_row()
-        .flex_shrink(1.0)
-        .min_w(px(0.0))
-        .h(px(26.0))
-        .px(px(10.0))
-        .gap(px(8.0))
-        .items_center()
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
         .border_1()
         .border_color(white_a(0.12))
-        .rounded(px(6.0))
-        .cursor(Cursor::Pointer)
-        .window_drag(false)
-        .hover(|s| s.bg(white_a(0.05)))
-        .on_press(on_press)
+        .bg(c(crate::style::MENU))
+        .child(label(s, 12.0, FG))
+        .into_element()
+}
+
+/// What a pipeline badge shows: a merged branch, or a pipeline's state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Badge {
+    Merged,
+    Pipeline(Option<PipelineStatus>),
+}
+
+impl Badge {
+    /// The glyph, its colour, and the words a screen reader and a tooltip use.
+    pub fn parts(self) -> (&'static str, u32, &'static str) {
+        match self {
+            Badge::Merged => ("⤵", MERGED, "Merged"),
+            Badge::Pipeline(Some(PipelineStatus::Passed)) => ("✓", GREEN, "Pipeline passed"),
+            Badge::Pipeline(Some(PipelineStatus::Failed)) => ("✕", RED, "Pipeline failed"),
+            Badge::Pipeline(Some(PipelineStatus::Running)) => ("•", ACCENT, "Pipeline running"),
+            Badge::Pipeline(Some(PipelineStatus::Pending)) => ("•", DIM, "Pipeline waiting"),
+            Badge::Pipeline(Some(PipelineStatus::Manual)) => {
+                ("•", DIM, "Pipeline waits for a manual job")
+            }
+            Badge::Pipeline(Some(PipelineStatus::Canceled)) => ("✕", DIM, "Pipeline canceled"),
+            Badge::Pipeline(Some(PipelineStatus::Skipped)) => ("•", DIM, "Pipeline skipped"),
+            Badge::Pipeline(None) => ("•", DIM, "No pipeline"),
+        }
+    }
+}
+
+/// A small round badge: ✓ green passed, ✕ red failed, • blue running, grey
+/// for the rest, ⤵ purple for a merged branch.
+pub fn badge(b: Badge) -> View {
+    let (glyph, color, words) = b.parts();
+    view()
+        .flex_none()
+        .size(px(14.0))
+        .rounded(px(7.0))
+        .bg(ca(color, if b == Badge::Merged { 0.13 } else { 0.2 }))
+        .items_center()
+        .justify_center()
+        .label(words)
+        .tooltip(tip(words))
+        .child(label(glyph, 9.0, color).font_weight(FontWeight::BOLD))
+}
+
+/// Profile pictures found so far, by "host\nemail". None: the person has none.
+pub type Pictures = Signal<HashMap<String, Option<PathBuf>>>;
+
+pub fn picture_key(host: &str, email: &str) -> String {
+    format!("{host}\n{}", email.trim().to_lowercase())
+}
+
+/// A person's picture, or their initial on a colour of their own.
+pub fn avatar(pictures: Pictures, host: Option<&str>, name: &str, email: &str, size: f32) -> View {
+    let key = host.map(|h| picture_key(h, email));
+    let initial: String = name.chars().take(1).collect::<String>().to_uppercase();
+    let color = person_color(name);
+    view()
+        .flex_none()
+        .size(px(size))
+        .rounded(px(size / 2.0))
+        .overflow_hidden()
+        .bg(c(color))
+        .items_center()
+        .justify_center()
+        .child(dynamic(move || {
+            let path = key
+                .as_ref()
+                .and_then(|k| pictures.with(|p| p.get(k).cloned().flatten()));
+            match path {
+                Some(path) => image(format!("file://{}", path.display()))
+                    .size(px(size))
+                    .into_element(),
+                None => label(initial.clone(), (size * 0.5).round(), 0xff_ff_ff)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .into_element(),
+            }
+        }))
+}
+
+/// A quiet filter field: a search icon, the input, and its key cap. A press
+/// anywhere in the row gives it the keyboard.
+pub fn filter_field(
+    query: Signal<String>,
+    field: ElementRef,
+    placeholder: impl Fn() -> String + 'static,
+    keys: &str,
+    id: &'static str,
+) -> View {
+    let escape = crate::keys::field_escape(query, field);
+    view()
+        .flex_1()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .min_w(px(0.0))
+        .cursor(Cursor::Text)
+        .on_press(move || field.focus())
+        .child(crate::icons::search(12.0, c(FAINT)))
         .child(
-            label(s, 12.0, FG)
-                .truncate()
-                .flex_shrink(1.0)
-                .min_w(px(0.0)),
+            input()
+                .element_ref(&field)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(12.0))
+                .text_color(c(FG))
+                .value(move || query.get())
+                .placeholder(placeholder)
+                .placeholder_color(rgb(FAINT).to_hsla())
+                .test_id(id)
+                .on_key_press(escape)
+                .on_submit(move |_: &str| field.blur())
+                .on_change(move |t: &str| query.set(t.to_owned())),
         )
-        .child(key_cap(keys))
+        .child(small_key(keys))
+}
+
+/// A light switch, on the left of a menu item.
+pub fn switch(on: impl Fn() -> bool + Copy + 'static) -> View {
+    view()
+        .flex_none()
+        .flex_row()
+        .w(px(22.0))
+        .h(px(13.0))
+        .p(px(2.0))
+        .rounded(px(7.0))
+        .bg(move || {
+            if on() {
+                ca(ACCENT, 0.45)
+            } else {
+                white_a(0.12)
+            }
+        })
+        .child(
+            view()
+                .ml(move || px(if on() { 9.0 } else { 0.0 }))
+                .size(px(9.0))
+                .rounded(px(5.0))
+                .bg(move || if on() { c(FG) } else { white_a(0.55) }),
+        )
+}
+
+/// A radio button of a menu.
+pub fn radio(on: impl Fn() -> bool + Copy + 'static) -> View {
+    view()
+        .flex_none()
+        .size(px(14.0))
+        .rounded(px(7.0))
+        .border(px(1.5))
+        .border_color(move || if on() { c(ACCENT) } else { white_a(0.3) })
+        .items_center()
+        .justify_center()
+        .child(
+            view()
+                .size(px(6.0))
+                .rounded(px(3.0))
+                .bg(move || if on() { c(ACCENT) } else { white_a(0.0) }),
+        )
+}
+
+/// Initials of each person on their colour, overlapping, or their pictures.
+pub fn faces(pictures: Pictures, host: Option<&str>, names: &[String], emails: &[String]) -> View {
+    view()
+        .flex_row()
+        .flex_none()
+        .child(names.iter().take(4).enumerate().map(|(i, name)| {
+            let email = emails.get(i).map_or("", String::as_str);
+            avatar(pictures, host, name, email, 18.0)
+                .border_1()
+                .border_color(c(BG))
+                .ml(px(if i == 0 { 0.0 } else { -6.0 }))
+        }))
 }

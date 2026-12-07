@@ -4,7 +4,7 @@
 
 <h1 align="center">Gitublo</h1>
 
-<p align="center">A read-only dashboard for every Git repository on your Mac or Linux machine.</p>
+<p align="center">A read-only view of every Git repository on your Mac or Linux machine.</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-blue" alt="Licence: MIT or Apache 2.0">
@@ -13,36 +13,43 @@
   <img src="https://img.shields.io/badge/built%20with-NSH-6f42c1" alt="Built with NSH">
 </p>
 
-![The dashboard: every repository with its branch, changes, sync state and last commit](docs/screenshots/dashboard.png)
+![A project: its branches and history, the files of the selected change, and a character-level diff](docs/screenshots/project.png)
 
 ## What it shows
 
-- **Dashboard**: every repository found in your folders, with its branch, changed files, worktrees, commits ahead and behind, last commit and the last 14 days of activity. Cards at the top point to what needs a look: uncommitted work, merged worktrees, branches behind or not pushed.
-- **Merge requests and pull requests**: the open merge request of each branch, with its pipeline, its merge status and its description. Cards point to a failed pipeline or to conflicts.
-- **Worktrees**: each linked worktree with its own branch, changes and sync state. A worktree whose branch is already merged, by a merge commit or a squash, is marked so you can clean it up.
-- **Diffs down to the character**: the working tree diff and the diff of any commit, split or unified, with changes highlighted by line, word or character.
-- **Automatic refresh**: Gitublo watches your repositories and updates as soon as a file changes, even when its window is in the background.
-- **Search everything**: press ⌘K on any screen, or click **Search…** at the top, to find a project, a branch, a merge request, one of the last 200 commits of each project, or an action. Letters can be skipped and one typo is forgiven: `gtblo` and `gitbulo` both find `gitublo`. On the project list, the table behind the search shows only the projects that match, until you close it.
-- **Big files**: files and diffs over 5 MB open as plain numbered lines, read a few at a time: a 200 MB log opens in under a second.
-- **Favourites and categories**: projects are grouped by the server of their `origin` remote, such as `github.com` or your GitLab server. Projects with no remote go in "Local only". Right-click a project to star it, hide it or move it to a category of your own. Sort the list by category to see each category under its own heading.
-- **Drag and drop**: drop a repository folder on the window to add it. A linked worktree adds its main repository. A folder that holds several repositories becomes a new folder to search. To take an added repository off the dashboard, right-click it and choose "Remove from Gitublo".
+Gitublo has one window. The project list is always on the left, and the project you pick fills the rest.
 
-![A project: its worktrees, changed files, history and a character-level diff](docs/screenshots/project.png)
+- **Project list**: your favourites first. **Changed** shows the projects with uncommitted changes in any worktree, the most recent first, with the number of changed files. **All** shows every project, grouped by the server of its `origin` remote, such as `github.com` or your GitLab server. Projects with no remote go in "Local only". Press a group's heading to fold it. Right-click a project to star it, move it to a category of your own, hide it or show it in Finder.
+- **Branches and worktrees**: each worktree, and each branch with an open merge request, with its pipeline: ✓ passed, ✕ failed, • running. A worktree whose branch is already merged, by a merge commit or a squash, says "merged" so you can clean it up.
+- **Uncommitted changes and the whole branch**: the changes of the selected worktree, or every change of its branch since it left the default branch.
+- **History**: the commits of the branch, with their type, their authors and their profile pictures from GitLab or GitHub. Select a commit to read its full message and its files.
+- **Diffs down to the character**: one file at a time, unified or side by side, with changes highlighted by line, word or character. **Diff options** also hides whitespace changes, wraps long lines or shows the whole file. Gitublo keeps your choices.
+- **Merge requests and pull requests**: the title, who merges what, the pipeline with its stages and failed jobs, and the description.
+- **Issues**: a key such as `SHOP-142` in the branch name, the merge request's title or its description opens the issue. See `issue_url` in the configuration.
+- **Automatic refresh**: Gitublo watches your repositories and updates as soon as a file changes, even when its window is in the background.
+- **Find anything**: press ⌘K, or click **Find a project**, to find a project, a branch, a merge request, one of the last 200 commits of each project, or an action. Letters can be skipped and one typo is forgiven: `gtblo` and `gitbulo` both find `gitublo`.
+- **Big files**: files and diffs over 5 MB open as plain numbered lines, read a few at a time: a 200 MB log opens in under a second.
+- **Drag and drop**: drop a repository folder on the window to add it. A linked worktree adds its main repository. A folder that holds several repositories becomes a new folder to search. To take an added repository off the list, right-click it and choose "Remove from Gitublo".
+
+Gitublo opens on the last project you looked at.
 
 ## Merge requests and pull requests
 
 Gitublo reads the open merge requests of GitLab projects and the open pull requests of GitHub projects. It calls the GitLab and GitHub APIs directly, with a token for each server.
 
-For each project, the dashboard shows the merge request of the current branch, with a dot for its pipeline: green passed, red failed, blue running, grey none. The project screen has a **Merge request** tab next to **Changes**. It shows the description, the pipeline, what blocks the merge, and every other open merge request of the project.
+Each branch shows the pipeline of its merge request. The merge request button at the top right, or ⇧⌘M, opens a panel with the description, the pipeline and what blocks the merge. For a big pipeline the panel shows a bar with one segment per stage, the counts of jobs, the failed and running jobs, and the full list of jobs by stage on request.
 
-![The merge request of a branch: its status and its description](docs/screenshots/merge-request.png)
+![The merge request panel: its pipeline and its description](docs/screenshots/merge-request.png)
 
 Gitublo makes these requests:
 
 - one per project, for the list of open merge requests
-- one more per merge request of a local branch, for its pipeline (2 on GitHub: the pull request, then its checks)
+- one more per merge request of a local branch, for its pipeline (2 on GitHub: the pull request, then its checks). For the project on screen, one more per open merge request.
+- when a project opens: one for its visibility (private, internal or public), at most once a day
+- when the merge request panel opens: the pipeline and its jobs (100 jobs per request), then again every 10 seconds while the pipeline runs
+- once per person: their profile picture. Gitublo keeps it on disk at the size it is drawn, and shows initials for people with no picture.
 
-It reads them after each scan, every 3 minutes, and when the branches of a project move. Every request is a GET: Gitublo never changes anything on the server.
+It reads the merge requests after each scan, every 3 minutes, and when the branches of a project move. Every request is a GET: Gitublo never changes anything on the server.
 
 ### Where the token comes from
 
@@ -82,17 +89,18 @@ On Linux, use Ctrl where macOS uses ⌘. Press ⌘/ in the app to see this list.
 
 | Keys | What they do |
 |---|---|
-| ⌘K | Search projects, branches, merge requests, commits and actions, from any screen. On the project list, what you type also filters the table. |
+| ⌘K | Find a project, branch, merge request, commit or action |
+| ⌥⌘1 and ⌥⌘2 | Show the projects with changes, or all projects |
 | ⌘R | Scan again and read the merge requests |
-| ⌘1 to ⌘6 | Pick a view in the sidebar |
-| ↑ and ↓, then Enter or ⌘↓ | Select a project in the list and open it |
-| ⌘O | Open the merge request of the branch, or the project online |
-| Esc or ⌘[ | Back to all projects |
-| ↑ and ↓ in a project | Previous or next commit |
-| ⇧⌘M | Changes or merge request |
-| ⇧⌘W | Next worktree |
-| ⇧⌘D | Split or unified diff |
-| ⌘L and ⇧⌘L | Lines, words or characters |
+| ⌘1, ⌘2, ⌘3 | Filter branches, commits or files, then use ↑, ↓ and Enter in that list |
+| ↑ and ↓ | Move in the list you used last |
+| ⇧⌘M | Open or close the merge request |
+| ⇧⌘F | Show the worktree's folder in Finder |
+| ⌘I | Open the issue |
+| ⌘O | Open the merge request, or the project, in the browser |
+| ⌥⌘D | Diff options |
+| ⇧⌘D | Unified or side by side diff |
+| Esc | Close the menu or the merge request |
 
 In the search:
 
@@ -132,7 +140,7 @@ nsh package --target macos    # or linux
 
 On Linux, Gitublo needs GTK 4.14 or later and its development files.
 
-On the first launch, Gitublo asks which folders to search. You can change them later with **Change folders…** at the bottom of the sidebar.
+On the first launch, Gitublo asks which folders to search. To change them later, click the settings button at the bottom of the project list, then **Change folders…**.
 
 ## Configuration
 
@@ -148,7 +156,8 @@ Gitublo keeps its settings in `~/.config/gitublo/config.json` (or `$XDG_CONFIG_H
   "favourites": [],
   "categories": [],
   "assignments": {},
-  "hidden": []
+  "hidden": [],
+  "issue_url": "https://issues.example.com/browse/{key}"
 }
 ```
 
@@ -163,12 +172,15 @@ Gitublo keeps its settings in `~/.config/gitublo/config.json` (or `$XDG_CONFIG_H
 | `categories` | Categories you created. Each server is a category too. |
 | `assignments` | Project path to category, when it is not the project's server. |
 | `hidden` | Projects left out of the lists, by path. |
+| `issue_url` | Where an issue key such as `SHOP-142` opens, with `{key}` where the key goes. Without it, a link that holds the key in the merge request's description opens, else a `#123` opens that issue on GitLab or GitHub. |
 
-The host lists say which API Gitublo calls for a server, GitLab or GitHub, and which button a project shows: **Open in GitLab** or **Open in GitHub**.
+The app also keeps your choices here: the list mode, folded groups and the diff options.
+
+The host lists say which API Gitublo calls for a server, GitLab or GitHub. **Open the config file** in the settings menu opens this file.
 
 The environment variable `GITUBLO_ROOTS` replaces `roots` for one run. It takes a list of folders separated by `:`.
 
-Gitublo also keeps the last list of projects and their merge requests in a cache, so the dashboard shows at once on the next launch: `~/Library/Caches/gitublo/projects.json` on macOS, `~/.cache/gitublo/projects.json` on Linux.
+Gitublo also keeps the last list of projects and their merge requests in a cache, so the list shows at once on the next launch: `~/Library/Caches/gitublo/projects.json` on macOS, `~/.cache/gitublo/projects.json` on Linux. The same folder keeps the last project you looked at (`last-project`), the projects' visibility (`visibility.json`) and the profile pictures (`avatars`).
 
 ## Tests
 

@@ -12,7 +12,6 @@ use gitublo_core::Project;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
-use crate::dashboard::Filter;
 use crate::data::{MergeRequests, Prefs};
 use crate::style::tilde;
 
@@ -54,7 +53,8 @@ impl Group {
 pub enum Action {
     Refresh,
     ChangeFolders,
-    View(Filter),
+    /// The project list: true for every project, false for the changed ones.
+    ShowAll(bool),
     Shortcuts,
     SplitOrUnified,
     /// 0 lines, 1 words, 2 characters.
@@ -138,8 +138,6 @@ pub struct Hit {
 pub struct Results {
     /// Each group with its best hits and how many matched in all, best group first.
     pub groups: Vec<(Group, Vec<Hit>, usize)>,
-    /// Every project with a result, shown or not; None when nothing was searched.
-    pub projects: Option<Vec<String>>,
 }
 
 /// Starts the thread that reads the recent commits of the projects it is told of.
@@ -320,22 +318,21 @@ fn actions(project_open: bool) -> Vec<Entry> {
         ("Refresh now", Some("mod+r"), Action::Refresh),
         ("Change folders…", None, Action::ChangeFolders),
     ];
-    let views = [
-        ("Show all projects", "mod+1"),
-        ("Show projects with changes", "mod+2"),
-        ("Show projects not pushed", "mod+3"),
-        ("Show open merge requests", "mod+4"),
-        ("Show projects behind upstream", "mod+5"),
-        ("Show idle projects", "mod+6"),
-    ];
-    for ((title, keys), filter) in views.into_iter().zip(crate::keys::VIEWS) {
-        list.push((title, Some(keys), Action::View(filter)));
-    }
+    list.push((
+        "Show the projects with changes",
+        Some("alt+mod+1"),
+        Action::ShowAll(false),
+    ));
+    list.push((
+        "Show all projects",
+        Some("alt+mod+2"),
+        Action::ShowAll(true),
+    ));
     list.push(("Keyboard shortcuts", Some("mod+/"), Action::Shortcuts));
     if project_open {
         list.extend([
             (
-                "Split or unified diff",
+                "Unified or side by side diff",
                 Some("shift+mod+d"),
                 Action::SplitOrUnified,
             ),
@@ -444,14 +441,7 @@ pub fn search(corpus: &Corpus, query: &str, expanded: Option<Group>) -> Results 
             }
         }
     }
-    group(
-        corpus,
-        &snapshot,
-        found,
-        (expanded, only_actions),
-        query,
-        &mut matcher,
-    )
+    group(corpus, &snapshot, found, expanded, query, &mut matcher)
 }
 
 /// The commits of each project at the time of a search: id, name, commits.
@@ -533,7 +523,7 @@ fn group(
     corpus: &Corpus,
     commits: &Snapshot,
     found: Vec<Found>,
-    (expanded, only_actions): (Option<Group>, bool),
+    expanded: Option<Group>,
     query: &str,
     matcher: &mut Matcher,
 ) -> Results {
@@ -542,21 +532,7 @@ fn group(
     let best = found.iter().map(|f| f.score).max().unwrap_or(0);
     let floor = best * 2 / 5;
     let mut by_group: HashMap<Group, Vec<Found>> = HashMap::new();
-    let mut projects = std::collections::BTreeSet::new();
     for f in found.into_iter().filter(|f| f.score >= floor) {
-        let project = match f.at {
-            Source::Entry(i) => match &corpus.entries[i].target {
-                Target::Project(id)
-                | Target::Worktree { project: id, .. }
-                | Target::MergeRequest { project: id, .. }
-                | Target::Commit { project: id, .. } => Some(id),
-                Target::Action(_) => None,
-            },
-            Source::Commit(p, _) => Some(&commits[p].0),
-        };
-        if let Some(id) = project {
-            projects.insert(id.clone());
-        }
         let g = match f.at {
             Source::Entry(i) => corpus.entries[i].group,
             Source::Commit(..) => Group::Commits,
@@ -576,7 +552,6 @@ fn group(
     let mut marks = Vec::new();
     let variants = marks_patterns(query);
     Results {
-        projects: (!only_actions).then(|| projects.into_iter().collect()),
         groups: groups
             .into_iter()
             .map(|(g, list)| {
@@ -707,10 +682,7 @@ fn first_results(corpus: &Corpus, only_actions: bool, expanded: Option<Group>) -
             groups.push((g, hits, total));
         }
     }
-    Results {
-        groups,
-        projects: None,
-    }
+    Results { groups }
 }
 
 #[cfg(test)]
@@ -785,7 +757,6 @@ mod tests {
     fn scattered_letters_find_nothing() {
         let r = search(&corpus(), "fzul", None);
         assert!(r.groups.is_empty(), "{:?}", r.groups);
-        assert_eq!(r.projects.as_deref(), Some(&[][..]));
     }
 
     #[test]

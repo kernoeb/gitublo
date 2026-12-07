@@ -245,6 +245,7 @@ pub(crate) fn summary(dir: &Path, files: &[ChangedFile]) -> ChangeSummary {
             .and_then(|d| i64::try_from(d.as_secs()).ok());
         if let Some(t) = mtime {
             s.oldest_change = Some(s.oldest_change.map_or(t, |o: i64| o.min(t)));
+            s.newest_change = Some(s.newest_change.map_or(t, |n: i64| n.max(t)));
         }
     }
     s

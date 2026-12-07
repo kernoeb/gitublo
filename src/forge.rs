@@ -10,7 +10,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use gitublo_core::{Api, Fixture, Http, MergeRequest, Project, Remote, RemoteKind};
+use gitublo_core::{
+    Api, Avatars, Fixture, Http, Known, MergeRequest, Pipeline, Project, Remote, RemoteKind,
+    Visibility,
+};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::data::CacheStore;
@@ -31,6 +34,18 @@ pub struct Target {
 }
 
 impl Target {
+    /// Also reads the pipeline of every open merge request of the project,
+    /// for the project on screen: one more call each.
+    #[must_use]
+    pub fn with_branches(mut self, more: impl IntoIterator<Item = String>) -> Target {
+        for b in more {
+            if !self.branches.contains(&b) {
+                self.branches.push(b);
+            }
+        }
+        self
+    }
+
     /// None when the project has no GitLab or GitHub remote.
     #[must_use]
     pub fn of(p: &Project) -> Option<Target> {
@@ -54,6 +69,8 @@ pub enum Request {
     /// Every project; the cache store of the current scan.
     All(Vec<Target>, Arc<CacheStore>),
     One(Target, Arc<CacheStore>),
+    /// The project just opened: read at once, with no gap.
+    Now(Target, Arc<CacheStore>),
 }
 
 /// What changes the merge requests a project needs: its branches, where they
@@ -71,27 +88,225 @@ pub fn refs_moved(old: &Project, new: &Project) -> bool {
     old.remote != new.remote || refs(old) != refs(new)
 }
 
-/// Starts the forge thread. `GITUBLO_FORGE_FIXTURE=<dir>` reads JSON files
-/// from `dir` in place of the APIs, for screenshots and tests.
+/// Starts the forge threads: one keeps the merge requests fresh, the other
+/// reads what a screen asks for. `GITUBLO_FORGE_FIXTURE=<dir>` reads JSON
+/// files from `dir` in place of the APIs, for screenshots and tests.
 #[must_use]
-pub fn start() -> (Sender<Request>, UnboundedReceiver<Fetched>) {
+pub fn start() -> (
+    Sender<Request>,
+    UnboundedReceiver<Fetched>,
+    Sender<Ask>,
+    UnboundedReceiver<Detail>,
+) {
     let (req_tx, req_rx) = channel();
     let (tx, rx) = unbounded_channel();
-    let api: Box<dyn Api + Send> = match std::env::var_os("GITUBLO_FORGE_FIXTURE") {
-        Some(dir) => Box::new(Fixture::new(PathBuf::from(dir))),
-        None => Box::new(Http::new(TIMEOUT)),
+    let (ask_tx, ask_rx) = channel();
+    let (detail_tx, detail_rx) = unbounded_channel();
+    let api: Arc<dyn Api + Send + Sync> = match std::env::var_os("GITUBLO_FORGE_FIXTURE") {
+        Some(dir) => Arc::new(Fixture::new(PathBuf::from(dir))),
+        None => Arc::new(Http::new(TIMEOUT)),
     };
+    let mr_api = api.clone();
     let spawned = std::thread::Builder::new()
         .name("gitublo-forge".into())
-        .spawn(move || run(api.as_ref(), &req_rx, &tx));
+        .spawn(move || run(mr_api.as_ref(), &req_rx, &tx));
     if let Err(e) = spawned {
         log::error!("cannot start the forge thread: {e}");
     }
-    (req_tx, rx)
+    let spawned = std::thread::Builder::new()
+        .name("gitublo-details".into())
+        .spawn(move || answer(api.as_ref(), &ask_rx, &detail_tx));
+    if let Err(e) = spawned {
+        log::error!("cannot start the details thread: {e}");
+    }
+    (req_tx, rx, ask_tx, detail_rx)
 }
 
-/// Merge requests read in one refresh, by project id.
-pub type Fetched = Vec<(String, Vec<MergeRequest>)>;
+/// What a screen asks the details thread for.
+pub enum Ask {
+    /// Who can see the project. Read again once a day at most.
+    Visibility { id: String, remote: Remote },
+    /// The pipeline of a merge request, with its jobs.
+    Pipeline {
+        id: String,
+        remote: Remote,
+        mr: Box<MergeRequest>,
+    },
+    /// The profile pictures of these people, `size` pixels square.
+    Avatars {
+        remote: Remote,
+        emails: Vec<String>,
+        /// The commit whose history names them: GitHub finds pictures by commit.
+        tip: Option<String>,
+        size: u32,
+    },
+}
+
+/// What the details thread found.
+pub enum Detail {
+    Visibility(String, Visibility),
+    /// Project id and merge request number, and the pipeline or the error.
+    Pipeline(String, u64, Result<Option<Pipeline>, String>),
+    /// Host and lowercase email, and the picture's file when there is one.
+    Avatar(String, String, Option<PathBuf>),
+}
+
+/// How long a project's visibility is kept before it is read again.
+const VISIBILITY_FOR: i64 = 86_400;
+
+/// Visibility by project id, with the Unix time it was read.
+pub type Visibilities = HashMap<String, (Visibility, i64)>;
+
+fn meta_path() -> PathBuf {
+    crate::data::cache_dir().join("visibility.json")
+}
+
+/// The visibilities read on earlier runs.
+#[must_use]
+pub fn load_visibilities() -> Visibilities {
+    std::fs::read(meta_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn avatars_dir() -> PathBuf {
+    crate::data::cache_dir().join("avatars")
+}
+
+fn answer(api: &(dyn Api + Send + Sync), rx: &Receiver<Ask>, tx: &UnboundedSender<Detail>) {
+    let mut seen = load_visibilities();
+    let avatars = Avatars::new(avatars_dir());
+    while let Ok(ask) = rx.recv() {
+        if tx.is_closed() {
+            break;
+        }
+        match ask {
+            Ask::Visibility { id, remote } => {
+                let now = crate::style::now();
+                if let Some((v, at)) = seen.get(&id)
+                    && now - at < VISIBILITY_FOR
+                {
+                    let _ = tx.send(Detail::Visibility(id, *v));
+                    continue;
+                }
+                if !api.available(remote.kind, &remote.host) {
+                    continue;
+                }
+                match gitublo_core::visibility(api, &remote) {
+                    Ok(v) => {
+                        seen.insert(id.clone(), (v, now));
+                        if let Ok(json) = serde_json::to_vec(&seen) {
+                            let _ = write_file(&meta_path(), &json);
+                        }
+                        let _ = tx.send(Detail::Visibility(id, v));
+                    }
+                    Err(e) => log::debug!("{}: {e}", remote.path),
+                }
+            }
+            Ask::Pipeline { id, remote, mr } => {
+                let found = gitublo_core::pipeline(api, &remote, &mr).map_err(|e| e.to_string());
+                if let Err(e) = &found {
+                    log::debug!("{} {}: {e}", remote.path, mr.reference());
+                }
+                let _ = tx.send(Detail::Pipeline(id, mr.number, found));
+            }
+            Ask::Avatars {
+                remote,
+                emails,
+                tip,
+                size,
+            } => find_avatars(api, &avatars, &remote, &emails, tip.as_deref(), size, tx),
+        }
+    }
+}
+
+/// Sends the picture of each email: from the disk when it is there, else
+/// from the server, which is asked once per person.
+fn find_avatars(
+    api: &(dyn Api + Send + Sync),
+    avatars: &Avatars,
+    remote: &Remote,
+    emails: &[String],
+    tip: Option<&str>,
+    size: u32,
+    tx: &UnboundedSender<Detail>,
+) {
+    let host = remote.host.as_str();
+    let mut unknown = Vec::new();
+    for email in emails {
+        let email = email.trim().to_lowercase();
+        match avatars.known(host, &email) {
+            Known::Picture(path) => {
+                let _ = tx.send(Detail::Avatar(host.to_owned(), email, Some(path)));
+            }
+            Known::Missing => {
+                let _ = tx.send(Detail::Avatar(host.to_owned(), email, None));
+            }
+            Known::Unknown => unknown.push(email),
+        }
+    }
+    if unknown.is_empty() || !api.available(remote.kind, host) {
+        return;
+    }
+    let urls: Vec<(String, Option<String>)> = match remote.kind {
+        RemoteKind::GitLab => unknown
+            .iter()
+            .map(|e| {
+                let url = gitublo_core::gitlab_avatar(api, host, e, size)
+                    .map_err(|err| log::debug!("avatar: {err}"))
+                    .ok()
+                    .flatten();
+                (e.clone(), url)
+            })
+            .collect(),
+        RemoteKind::GitHub => {
+            let found = tip
+                .map(|sha| gitublo_core::github_avatars(api, remote, sha, size))
+                .transpose()
+                .unwrap_or_default()
+                .unwrap_or_default();
+            unknown
+                .iter()
+                .map(|e| {
+                    let url = found.iter().find(|(f, _)| f == e).map(|(_, u)| u.clone());
+                    (e.clone(), url)
+                })
+                .collect()
+        }
+        RemoteKind::Other => return,
+    };
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..WORKERS.min(urls.len()) {
+            s.spawn(|| {
+                while let Some((email, url)) = urls.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let path = url.as_deref().and_then(|u| {
+                        let bytes = api.fetch(u).map_err(|e| log::debug!("avatar: {e}")).ok()?;
+                        avatars.store(host, email, &bytes, size)
+                    });
+                    if path.is_none() {
+                        avatars.mark_missing(host, email);
+                    }
+                    let _ = tx.send(Detail::Avatar(host.to_owned(), email.clone(), path));
+                }
+            });
+        }
+    });
+}
+
+fn write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Merge requests read in one refresh, by project id, and the hosts with no
+/// token, whose merge requests stay unknown.
+pub type Fetched = (Vec<(String, Vec<MergeRequest>)>, Vec<String>);
 
 type Results = UnboundedSender<Fetched>;
 
@@ -106,7 +321,7 @@ struct State {
     waiting: HashMap<String, (Instant, Target, Arc<CacheStore>)>,
 }
 
-fn run(api: &(dyn Api + Send), rx: &Receiver<Request>, tx: &Results) {
+fn run(api: &(dyn Api + Send + Sync), rx: &Receiver<Request>, tx: &Results) {
     let mut state = State {
         hosts: HashMap::new(),
         told_off: HashSet::new(),
@@ -129,6 +344,10 @@ fn run(api: &(dyn Api + Send), rx: &Receiver<Request>, tx: &Results) {
                 // or the server may have refused a token. A known token costs nothing.
                 state.hosts.clear();
                 refresh(api, &mut state, targets, &store, tx);
+            }
+            Some(Request::Now(target, store)) => {
+                state.waiting.remove(&target.id);
+                refresh(api, &mut state, vec![target], &store, tx);
             }
             Some(Request::One(target, store)) => {
                 let due = state
@@ -159,7 +378,7 @@ fn run(api: &(dyn Api + Send), rx: &Receiver<Request>, tx: &Results) {
 /// Reads the merge requests of `targets` on a few threads, then sends them
 /// and saves them in one go.
 fn refresh(
-    api: &(dyn Api + Send),
+    api: &(dyn Api + Send + Sync),
     state: &mut State,
     targets: Vec<Target>,
     store: &CacheStore,
@@ -181,11 +400,18 @@ fn refresh(
             entry.insert(ok);
         }
     }
+    let off: Vec<String> = state
+        .hosts
+        .iter()
+        .filter(|(_, ok)| !**ok)
+        .map(|((_, host), _)| host.clone())
+        .collect();
     let targets: Vec<Target> = targets
         .into_iter()
         .filter(|t| state.hosts.get(&(t.remote.kind, t.remote.host.clone())) == Some(&true))
         .collect();
     if targets.is_empty() {
+        let _ = tx.send((Vec::new(), off));
         return;
     }
     let next = AtomicUsize::new(0);
@@ -217,5 +443,5 @@ fn refresh(
         api.calls() - calls_before
     );
     store.save_merge_requests(&fetched);
-    let _ = tx.send(fetched);
+    let _ = tx.send((fetched, off));
 }

@@ -6,7 +6,9 @@ use std::path::{Component, PathBuf};
 
 use serde::Deserialize;
 
-use crate::{MergeRequest, MergeStatus, PipelineStatus, Remote, RemoteKind};
+use crate::{
+    Job, MergeRequest, MergeStatus, Pipeline, PipelineStatus, Remote, RemoteKind, Visibility,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForgeError {
@@ -44,6 +46,17 @@ pub trait Api: Sync {
     /// When the request fails, times out, or there is no API for `kind`.
     fn get(&self, kind: RemoteKind, host: &str, endpoint: &str) -> Result<Vec<u8>, ForgeError>;
 
+    /// The body of a GET on `url`, a full HTTPS address: a profile picture.
+    /// No token goes with it.
+    ///
+    /// # Errors
+    ///
+    /// When the request fails, or the URL is not HTTPS.
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, ForgeError> {
+        let _ = url;
+        Err(ForgeError::Unsupported)
+    }
+
     /// Requests made so far, to measure a refresh.
     fn calls(&self) -> usize {
         0
@@ -70,13 +83,48 @@ impl Api for Fixture {
     }
 
     fn get(&self, _kind: RemoteKind, host: &str, endpoint: &str) -> Result<Vec<u8>, ForgeError> {
-        let path = endpoint.split('?').next().unwrap_or_default();
-        let relative = PathBuf::from(format!("{}.json", path.replace("%2F", "/")));
-        if relative
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
+        let (path, query) = endpoint.split_once('?').unwrap_or((endpoint, ""));
+        let path = path.replace("%2F", "/");
+        // An answer that depends on the query, such as a search by email,
+        // has the query in its file name.
+        let with_query = format!("{path}@{}.json", query.replace('/', "%2F"));
+        let names = [with_query, format!("{path}.json")];
+        let mut last = ForgeError::Failed(format!("no fixture for {endpoint}"));
+        for name in names
+            .iter()
+            .filter(|_| !query.is_empty())
+            .chain(names.last())
         {
-            return Err(ForgeError::Failed(format!("bad endpoint {endpoint}")));
+            match self.read(host, name) {
+                Ok(body) => return Ok(body),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, ForgeError> {
+        let rest = url
+            .strip_prefix("https://")
+            .ok_or_else(|| ForgeError::Failed("not HTTPS".into()))?;
+        let rest = rest.split(['?', '#']).next().unwrap_or_default();
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        self.read(host, path)
+    }
+}
+
+impl Fixture {
+    fn read(&self, host: &str, relative: &str) -> Result<Vec<u8>, ForgeError> {
+        let relative = PathBuf::from(relative);
+        if relative.as_os_str().is_empty()
+            || relative
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err(ForgeError::Failed(format!(
+                "bad endpoint {}",
+                relative.display()
+            )));
         }
         std::fs::read(self.dir.join(host).join(relative))
             .map_err(|e| ForgeError::Failed(e.to_string()))
@@ -250,6 +298,7 @@ struct GlMergeRequest {
     updated_at: String,
     /// Only in a single merge request's answer.
     head_pipeline: Option<GlPipeline>,
+    sha: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -261,7 +310,11 @@ struct GlUser {
 
 #[derive(Deserialize)]
 struct GlPipeline {
+    #[serde(default)]
+    id: Option<u64>,
     status: String,
+    #[serde(default)]
+    web_url: Option<String>,
 }
 
 impl GlMergeRequest {
@@ -292,7 +345,13 @@ impl GlMergeRequest {
                 })
                 .unwrap_or_default(),
             merge_status,
-            pipeline: self.head_pipeline.and_then(|p| gitlab_pipeline(&p.status)),
+            pipeline: self
+                .head_pipeline
+                .as_ref()
+                .and_then(|p| gitlab_pipeline(&p.status)),
+            pipeline_id: self.head_pipeline.as_ref().and_then(|p| p.id),
+            pipeline_url: self.head_pipeline.and_then(|p| p.web_url),
+            sha: self.sha,
             updated_at: unix(&self.updated_at),
         }
     }
@@ -384,6 +443,9 @@ impl GhPull {
                 MergeStatus::Unknown
             },
             pipeline: None,
+            pipeline_id: None,
+            pipeline_url: None,
+            sha: (!self.head.sha.is_empty()).then_some(self.head.sha),
             updated_at: unix(&self.updated_at),
         }
     }
@@ -415,8 +477,83 @@ struct GhChecks {
 
 #[derive(Deserialize)]
 struct GhCheckRun {
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    name: String,
     status: String,
     conclusion: Option<String>,
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    completed_at: Option<String>,
+    #[serde(default)]
+    html_url: String,
+}
+
+impl GhChecks {
+    /// The check runs as a pipeline of one stage. None when there are none.
+    fn pipeline(&self, url: &str) -> Option<Pipeline> {
+        let status = self.status();
+        status?;
+        let started = self
+            .check_runs
+            .iter()
+            .filter_map(|r| r.started_at.as_deref().map(unix))
+            .filter(|t| *t > 0)
+            .min();
+        let ended = if self.check_runs.iter().all(|r| r.status == "completed") {
+            self.check_runs
+                .iter()
+                .filter_map(|r| r.completed_at.as_deref().map(unix))
+                .max()
+        } else {
+            Some(now())
+        };
+        let duration = match (started, ended) {
+            (Some(s), Some(e)) if e >= s => u64::try_from(e - s).ok(),
+            _ => None,
+        };
+        let jobs = self
+            .check_runs
+            .iter()
+            .map(|r| {
+                let run_time = match (r.started_at.as_deref(), r.completed_at.as_deref()) {
+                    (Some(s), Some(e)) => u64::try_from(unix(e) - unix(s)).ok(),
+                    _ => None,
+                };
+                Job {
+                    id: r.id,
+                    name: r.name.clone(),
+                    stage: "checks".to_owned(),
+                    status: run_status(r),
+                    duration: run_time,
+                    url: r.html_url.clone(),
+                }
+            })
+            .collect();
+        Some(Pipeline {
+            id: None,
+            status,
+            url: url.to_owned(),
+            duration,
+            stages: vec!["checks".to_owned()],
+            jobs,
+        })
+    }
+}
+
+fn run_status(r: &GhCheckRun) -> Option<PipelineStatus> {
+    match (r.status.as_str(), r.conclusion.as_deref()) {
+        ("in_progress", _) => Some(PipelineStatus::Running),
+        ("completed", Some("success" | "neutral")) => Some(PipelineStatus::Passed),
+        ("completed", Some("failure" | "timed_out" | "action_required" | "startup_failure")) => {
+            Some(PipelineStatus::Failed)
+        }
+        ("completed", Some("cancelled" | "stale")) => Some(PipelineStatus::Canceled),
+        ("completed", Some("skipped")) => Some(PipelineStatus::Skipped),
+        _ => None,
+    }
 }
 
 impl GhChecks {
@@ -449,6 +586,241 @@ impl GhChecks {
             },
         )
     }
+}
+
+/// Who can see the project on its server.
+///
+/// # Errors
+///
+/// When the project cannot be read.
+pub fn visibility(api: &dyn Api, remote: &Remote) -> Result<Visibility, ForgeError> {
+    #[derive(Deserialize)]
+    struct Repo {
+        visibility: Option<String>,
+        #[serde(default)]
+        private: bool,
+    }
+    let endpoint = match remote.kind {
+        RemoteKind::GitLab => format!("projects/{}", encode(&remote.path)),
+        RemoteKind::GitHub => format!("repos/{}", remote.path),
+        RemoteKind::Other => return Err(ForgeError::Unsupported),
+    };
+    let repo: Repo = json(&api.get(remote.kind, &remote.host, &endpoint)?)?;
+    Ok(match repo.visibility.as_deref() {
+        Some("public") => Visibility::Public,
+        Some("internal") => Visibility::Internal,
+        Some("private") => Visibility::Private,
+        _ if repo.private => Visibility::Private,
+        _ => Visibility::Public,
+    })
+}
+
+/// At most this many pages of jobs: 1,000 jobs.
+const JOB_PAGES: u32 = 10;
+
+/// The pipeline of a merge request with its jobs: GitLab's head pipeline,
+/// or the check runs of the head commit on GitHub. None when it has none.
+///
+/// # Errors
+///
+/// When the pipeline or its jobs cannot be read.
+pub fn pipeline(
+    api: &dyn Api,
+    remote: &Remote,
+    mr: &MergeRequest,
+) -> Result<Option<Pipeline>, ForgeError> {
+    match remote.kind {
+        RemoteKind::GitLab => {
+            let Some(id) = mr.pipeline_id else {
+                return Ok(None);
+            };
+            gitlab_pipeline_jobs(api, remote, id).map(Some)
+        }
+        RemoteKind::GitHub => {
+            let Some(sha) = &mr.sha else { return Ok(None) };
+            let endpoint = format!(
+                "repos/{}/commits/{sha}/check-runs?per_page=100",
+                remote.path
+            );
+            let checks: GhChecks = json(&api.get(RemoteKind::GitHub, &remote.host, &endpoint)?)?;
+            Ok(checks.pipeline(&format!("{}/checks", mr.url)))
+        }
+        RemoteKind::Other => Err(ForgeError::Unsupported),
+    }
+}
+
+fn gitlab_pipeline_jobs(api: &dyn Api, remote: &Remote, id: u64) -> Result<Pipeline, ForgeError> {
+    #[derive(Deserialize)]
+    struct GlPipelineDetail {
+        status: String,
+        #[serde(default)]
+        web_url: String,
+        duration: Option<f64>,
+        started_at: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct GlJob {
+        id: u64,
+        name: String,
+        #[serde(default)]
+        stage: String,
+        status: String,
+        duration: Option<f64>,
+        #[serde(default)]
+        web_url: String,
+    }
+    let project = format!("projects/{}/pipelines/{id}", encode(&remote.path));
+    let detail: GlPipelineDetail = json(&api.get(RemoteKind::GitLab, &remote.host, &project)?)?;
+    let mut jobs: Vec<GlJob> = Vec::new();
+    for page in 1..=JOB_PAGES {
+        let endpoint = format!("{project}/jobs?per_page=100&page={page}");
+        let list: Vec<GlJob> = json(&api.get(RemoteKind::GitLab, &remote.host, &endpoint)?)?;
+        let full = list.len() == 100;
+        jobs.extend(list);
+        if !full {
+            break;
+        }
+    }
+    jobs.sort_by_key(|j| j.id);
+    // Jobs are made stage by stage, so the first job of a stage tells its place.
+    let mut stages: Vec<String> = Vec::new();
+    for j in &jobs {
+        if !stages.contains(&j.stage) {
+            stages.push(j.stage.clone());
+        }
+    }
+    let duration = detail.duration.map(seconds).or_else(|| {
+        let started = unix(detail.started_at.as_deref()?);
+        (started > 0).then(|| u64::try_from(now() - started).unwrap_or(0))
+    });
+    Ok(Pipeline {
+        id: Some(id),
+        status: gitlab_pipeline(&detail.status),
+        url: detail.web_url,
+        duration,
+        stages,
+        jobs: jobs
+            .into_iter()
+            .map(|j| Job {
+                id: j.id,
+                status: job_status(&j.status),
+                name: j.name,
+                stage: j.stage,
+                duration: j.duration.map(seconds),
+                url: j.web_url,
+            })
+            .collect(),
+    })
+}
+
+/// A job that waits (created, pending, manual, scheduled) has no status.
+fn job_status(s: &str) -> Option<PipelineStatus> {
+    match gitlab_pipeline(s) {
+        Some(PipelineStatus::Pending | PipelineStatus::Manual) | None => None,
+        other => other,
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn seconds(s: f64) -> u64 {
+    s.max(0.0).round() as u64
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// The profile picture of the user with this email on a GitLab server, at
+/// `size` pixels. None when the user has no picture of their own.
+///
+/// # Errors
+///
+/// When the server cannot be asked.
+pub fn gitlab_avatar(
+    api: &dyn Api,
+    host: &str,
+    email: &str,
+    size: u32,
+) -> Result<Option<String>, ForgeError> {
+    #[derive(Deserialize)]
+    struct Avatar {
+        avatar_url: Option<String>,
+    }
+    let endpoint = format!("avatar?email={}&size={size}", query_value(email));
+    let found: Avatar = json(&api.get(RemoteKind::GitLab, host, &endpoint)?)?;
+    Ok(found.avatar_url.map(|u| no_identicon(&u)))
+}
+
+/// A Gravatar address answers 404 for no picture, rather than a drawn pattern.
+fn no_identicon(url: &str) -> String {
+    if url.contains("gravatar.com/") {
+        url.replace("d=identicon", "d=404")
+    } else {
+        url.to_owned()
+    }
+}
+
+/// The profile pictures of the authors of the last commits up to `sha`, by
+/// lowercase email, at `size` pixels: one request for up to 100 commits.
+///
+/// # Errors
+///
+/// When the commits cannot be read.
+pub fn github_avatars(
+    api: &dyn Api,
+    remote: &Remote,
+    sha: &str,
+    size: u32,
+) -> Result<Vec<(String, String)>, ForgeError> {
+    #[derive(Deserialize)]
+    struct Item {
+        commit: Inner,
+        author: Option<User>,
+    }
+    #[derive(Deserialize)]
+    struct Inner {
+        author: Option<Person>,
+    }
+    #[derive(Deserialize)]
+    struct Person {
+        email: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct User {
+        avatar_url: Option<String>,
+    }
+    let endpoint = format!(
+        "repos/{}/commits?sha={}&per_page=100",
+        remote.path,
+        query_value(sha)
+    );
+    let list: Vec<Item> = json(&api.get(RemoteKind::GitHub, &remote.host, &endpoint)?)?;
+    let mut out: Vec<(String, String)> = Vec::new();
+    for item in list {
+        let email = item.commit.author.and_then(|a| a.email);
+        let url = item.author.and_then(|u| u.avatar_url);
+        if let (Some(email), Some(url)) = (email, url) {
+            let email = email.to_lowercase();
+            if !out.iter().any(|(e, _)| *e == email) {
+                let sep = if url.contains('?') { '&' } else { '?' };
+                out.push((email, format!("{url}{sep}s={size}")));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A value for a URL query: letters, digits and `-._~` stay, the rest is escaped.
+fn query_value(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -705,5 +1077,153 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn visibility_of_gitlab_and_github() {
+        let api = Canned::new(&[
+            (
+                "projects/acme%2Fshop",
+                r#"{"id": 7, "visibility": "internal"}"#,
+            ),
+            ("repos/acme/site", r#"{"private": true}"#),
+            (
+                "repos/acme/docs",
+                r#"{"private": false, "visibility": "public"}"#,
+            ),
+        ]);
+        let gl = remote(RemoteKind::GitLab, "gitlab.example.com", "acme/shop");
+        assert_eq!(visibility(&api, &gl), Ok(Visibility::Internal));
+        let site = remote(RemoteKind::GitHub, "github.com", "acme/site");
+        assert_eq!(visibility(&api, &site), Ok(Visibility::Private));
+        let docs = remote(RemoteKind::GitHub, "github.com", "acme/docs");
+        assert_eq!(visibility(&api, &docs), Ok(Visibility::Public));
+    }
+
+    #[test]
+    fn gitlab_pipeline_with_stages_in_order() {
+        let jobs = r#"[
+          {"id": 31, "name": "deploy", "stage": "deploy", "status": "manual", "duration": null, "web_url": "https://g/j/31"},
+          {"id": 12, "name": "test-win", "stage": "test", "status": "failed", "duration": 241.6, "web_url": "https://g/j/12"},
+          {"id": 11, "name": "unit", "stage": "test", "status": "running", "duration": null, "web_url": "https://g/j/11"},
+          {"id": 3, "name": "compile", "stage": "build", "status": "success", "duration": 60.2, "web_url": "https://g/j/3"}
+        ]"#;
+        let api = Canned::new(&[
+            (
+                "projects/acme%2Fshop/pipelines/48213",
+                r#"{"id": 48213, "status": "running", "web_url": "https://g/p/48213", "duration": null, "started_at": null}"#,
+            ),
+            (
+                "projects/acme%2Fshop/pipelines/48213/jobs?per_page=100&page=1",
+                jobs,
+            ),
+        ]);
+        let r = remote(RemoteKind::GitLab, "gitlab.example.com", "acme/shop");
+        let mut m = gitlab_detail_model();
+        m.pipeline_id = Some(48213);
+        let p = pipeline(&api, &r, &m).unwrap().unwrap();
+        assert_eq!(p.id, Some(48213));
+        assert_eq!(p.status, Some(PipelineStatus::Running));
+        assert_eq!(p.stages, ["build", "test", "deploy"]);
+        assert_eq!(p.jobs.len(), 4);
+        let failed = p.jobs.iter().find(|j| j.name == "test-win").unwrap();
+        assert_eq!(failed.status, Some(PipelineStatus::Failed));
+        assert_eq!(failed.duration, Some(242));
+        let manual = p.jobs.iter().find(|j| j.name == "deploy").unwrap();
+        assert_eq!(manual.status, None);
+        m.pipeline_id = None;
+        assert_eq!(pipeline(&api, &r, &m).unwrap(), None);
+    }
+
+    fn gitlab_detail_model() -> MergeRequest {
+        json::<GlMergeRequest>(GITLAB_DETAIL.as_bytes())
+            .unwrap()
+            .into_model()
+    }
+
+    #[test]
+    fn merge_request_keeps_its_pipeline_id_and_sha() {
+        let m = gitlab_detail_model();
+        assert_eq!(m.pipeline_id, Some(55));
+        let list: Vec<GhPull> = json(GITHUB_LIST.as_bytes()).unwrap();
+        let pr = list.into_iter().next().unwrap().into_model();
+        assert_eq!(pr.sha.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn github_checks_as_one_stage() {
+        let api = Canned::new(&[(
+            "repos/acme/billing-api/commits/abc123/check-runs?per_page=100",
+            r#"{"check_runs": [
+                {"id": 1, "name": "lint", "status": "completed", "conclusion": "success",
+                 "started_at": "2026-12-01T10:00:00Z", "completed_at": "2026-12-01T10:01:00Z", "html_url": "https://github.com/c/1"},
+                {"id": 2, "name": "test", "status": "completed", "conclusion": "failure",
+                 "started_at": "2026-12-01T10:00:00Z", "completed_at": "2026-12-01T10:04:00Z", "html_url": "https://github.com/c/2"}]}"#,
+        )]);
+        let r = remote(RemoteKind::GitHub, "github.com", "acme/billing-api");
+        let list: Vec<GhPull> = json(GITHUB_LIST.as_bytes()).unwrap();
+        let pr = list.into_iter().next().unwrap().into_model();
+        let p = pipeline(&api, &r, &pr).unwrap().unwrap();
+        assert_eq!(p.status, Some(PipelineStatus::Failed));
+        assert_eq!(p.duration, Some(240));
+        assert_eq!(p.stages, ["checks"]);
+        assert_eq!(p.jobs[1].status, Some(PipelineStatus::Failed));
+        assert_eq!(p.url, "https://github.com/acme/billing-api/pull/45/checks");
+    }
+
+    #[test]
+    fn avatars_from_gitlab_and_github() {
+        let api = Canned::new(&[
+            (
+                "avatar?email=ann%40example.org&size=36",
+                r#"{"avatar_url": "https://secure.gravatar.com/avatar/abc?s=36&d=identicon"}"#,
+            ),
+            (
+                "repos/acme/billing-api/commits?sha=abc123&per_page=100",
+                r#"[{"sha": "abc123", "commit": {"author": {"email": "Dana@Example.org"}},
+                     "author": {"avatar_url": "https://avatars.githubusercontent.com/u/9?v=4"}},
+                    {"sha": "def", "commit": {"author": {"email": "dana@example.org"}}, "author": null}]"#,
+            ),
+        ]);
+        assert_eq!(
+            gitlab_avatar(&api, "gitlab.example.com", "ann@example.org", 36).unwrap(),
+            Some("https://secure.gravatar.com/avatar/abc?s=36&d=404".to_owned())
+        );
+        let r = remote(RemoteKind::GitHub, "github.com", "acme/billing-api");
+        assert_eq!(
+            github_avatars(&api, &r, "abc123", 36).unwrap(),
+            [(
+                "dana@example.org".to_owned(),
+                "https://avatars.githubusercontent.com/u/9?v=4&s=36".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn fixture_answers_by_query_and_fetches_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join("gitlab.example.com");
+        std::fs::create_dir_all(host.join("uploads")).unwrap();
+        std::fs::write(
+            host.join("avatar@email=ann%40example.org&size=36.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(host.join("avatar.json"), "[]").unwrap();
+        std::fs::write(host.join("uploads/ann.png"), "png").unwrap();
+        let f = Fixture::new(dir.path().to_path_buf());
+        let get = |e: &str| f.get(RemoteKind::GitLab, "gitlab.example.com", e).unwrap();
+        assert_eq!(get("avatar?email=ann%40example.org&size=36"), b"{}");
+        assert_eq!(get("avatar?email=bea%40example.org&size=36"), b"[]");
+        assert_eq!(
+            f.fetch("https://gitlab.example.com/uploads/ann.png?width=36")
+                .unwrap(),
+            b"png"
+        );
+        assert!(
+            f.fetch("http://gitlab.example.com/uploads/ann.png")
+                .is_err()
+        );
+        assert!(f.fetch("https://gitlab.example.com/../x").is_err());
     }
 }

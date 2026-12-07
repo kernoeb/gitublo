@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use gitublo_core::{BigFile, ChangedFile, Commit, DEBOUNCE, Hosts, MergeRequest, Project, Watcher};
+use gitublo_core::{
+    BigFile, BranchBase, ChangedFile, Commit, DEBOUNCE, Hosts, MergeRequest, Project, Watcher,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -314,7 +316,7 @@ pub fn merge(list: &mut Vec<Project>, scanned: Vec<Project>) -> bool {
 }
 
 /// Bump it when `Project` or `MergeRequest` changes shape: an old cache is then ignored.
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 /// Open merge requests by project id.
 pub type MergeRequests = HashMap<String, Vec<MergeRequest>>;
@@ -330,8 +332,9 @@ struct Cache {
     merge_requests: MergeRequests,
 }
 
+/// Gitublo's cache folder: `~/Library/Caches/gitublo` on macOS.
 #[must_use]
-pub fn cache_path() -> PathBuf {
+pub fn cache_dir() -> PathBuf {
     let base = if cfg!(target_os = "macos") {
         home().join("Library").join("Caches")
     } else {
@@ -340,7 +343,32 @@ pub fn cache_path() -> PathBuf {
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home().join(".cache"))
     };
-    base.join("gitublo").join("projects.json")
+    base.join("gitublo")
+}
+
+/// The project open when the app last ran: state, kept in the cache folder
+/// rather than with the settings.
+#[must_use]
+pub fn load_last_project() -> Option<String> {
+    let text = std::fs::read_to_string(cache_dir().join("last-project")).ok()?;
+    let id = text.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+pub fn save_last_project(id: &str) {
+    let path = cache_dir().join("last-project");
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(cache_dir())?;
+        std::fs::write(&path, id)
+    };
+    if let Err(e) = write() {
+        log::warn!("{}: {e}", path.display());
+    }
+}
+
+#[must_use]
+pub fn cache_path() -> PathBuf {
+    cache_dir().join("projects.json")
 }
 
 /// What the cache holds for these roots. None when there is no cache, or it
@@ -551,11 +579,56 @@ pub fn big_file(path: &Path, what: &str) -> Diff {
     }
 }
 
-/// The changed files of a worktree and their diff.
-#[derive(Clone)]
-pub struct Changes {
+/// Above this size a patch is not split by file: it shows whole, as plain lines.
+const SPLIT_MAX: usize = 64 * 1024 * 1024;
+
+/// Changed files and their patch, split by file.
+pub struct Files {
     pub files: Vec<ChangedFile>,
-    pub diff: Diff,
+    text: Option<Arc<str>>,
+    /// What every file shows when the patch could not be split.
+    whole: Diff,
+    parts: HashMap<String, std::ops::Range<usize>>,
+}
+
+impl Files {
+    fn new(files: Vec<ChangedFile>, patch: Result<String, String>, what: &str) -> Files {
+        match patch {
+            Ok(text) if text.len() <= SPLIT_MAX => {
+                let parts = gitublo_core::split_patch(&text).into_iter().collect();
+                Files {
+                    files,
+                    text: Some(text.into()),
+                    whole: Diff::Failed(String::new()),
+                    parts,
+                }
+            }
+            Ok(text) => Files {
+                files,
+                text: None,
+                whole: Diff::of(text, what),
+                parts: HashMap::new(),
+            },
+            Err(e) => Files {
+                files,
+                text: None,
+                whole: Diff::Failed(e),
+                parts: HashMap::new(),
+            },
+        }
+    }
+
+    /// The diff of one file.
+    #[must_use]
+    pub fn diff_of(&self, path: &str) -> Diff {
+        let Some(text) = &self.text else {
+            return self.whole.clone();
+        };
+        match self.parts.get(path) {
+            Some(range) => Diff::of(text[range.clone()].to_owned(), "File diff"),
+            None => Diff::Failed("No diff for this file".to_owned()),
+        }
+    }
 }
 
 /// The worktree's changed files and its diff against HEAD.
@@ -563,31 +636,103 @@ pub struct Changes {
 /// # Errors
 ///
 /// When git cannot list the changed files.
-pub fn load_changes(worktree: &Path) -> Result<Changes, String> {
+pub fn load_changes(worktree: &Path) -> Result<Files, String> {
     let files = gitublo_core::changed_files(worktree).map_err(|e| e.to_string())?;
-    let diff = match gitublo_core::working_diff(worktree) {
-        Ok(text) => Diff::of(text, "Working tree diff"),
-        Err(e) => Diff::Failed(e.to_string()),
-    };
-    Ok(Changes { files, diff })
+    let patch = gitublo_core::working_diff(worktree).map_err(|e| e.to_string());
+    Ok(Files::new(files, patch, "Working tree diff"))
 }
 
-/// The latest commits of `branch`, or of HEAD.
+/// The files a commit changes and its diff.
+///
+/// # Errors
+///
+/// When git cannot read the commit.
+pub fn load_commit(path: &Path, sha: &str) -> Result<Files, String> {
+    let files = gitublo_core::commit_files(path, sha).map_err(|e| e.to_string())?;
+    let text = gitublo_core::commit_diff(path, sha).map_err(|e| e.to_string());
+    Ok(Files::new(files, text, "Commit diff"))
+}
+
+/// Every change of a branch since it left the default branch.
+///
+/// # Errors
+///
+/// When git cannot compare the two commits.
+pub fn load_range(path: &Path, base: &BranchBase) -> Result<Files, String> {
+    let files =
+        gitublo_core::range_files(path, &base.base, &base.tip).map_err(|e| e.to_string())?;
+    let text = gitublo_core::range_diff(path, &base.base, &base.tip).map_err(|e| e.to_string());
+    Ok(Files::new(files, text, "Branch diff"))
+}
+
+/// The full name of branch `name`: the local one, else origin's. None when
+/// this machine has neither.
+#[must_use]
+pub fn branch_ref(path: &Path, name: &str) -> Option<String> {
+    gitublo_core::branch_ref(path, name)
+}
+
+/// The latest commits of `rev`, or of HEAD.
 ///
 /// # Errors
 ///
 /// When git cannot read the history.
-pub fn load_commits(worktree: &Path, branch: Option<&str>) -> Result<Vec<Commit>, String> {
-    // The full name: a tag with the branch's name would win over a bare one.
-    let rev = branch.map(|b| format!("refs/heads/{b}"));
-    gitublo_core::commits(worktree, rev.as_deref(), COMMIT_LIMIT).map_err(|e| e.to_string())
+pub fn load_commits(worktree: &Path, rev: Option<&str>) -> Result<Vec<Commit>, String> {
+    gitublo_core::commits(worktree, rev, COMMIT_LIMIT).map_err(|e| e.to_string())
 }
 
+/// Where `rev` left the default branch. None on the default branch.
 #[must_use]
-pub fn load_commit_diff(worktree: &Path, sha: &str) -> Diff {
-    match gitublo_core::commit_diff(worktree, sha) {
-        Ok(text) => Diff::of(text, "Commit diff"),
-        Err(e) => Diff::Failed(e.to_string()),
+pub fn load_base(path: &Path, rev: &str) -> Option<BranchBase> {
+    gitublo_core::branch_base(path, rev).ok().flatten()
+}
+
+/// How the diff shows, as the diff options menu sets it.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one switch of the menu"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiffPrefs {
+    /// 0 lines, 1 words, 2 characters.
+    pub highlight: usize,
+    pub side_by_side: bool,
+    pub hide_whitespace: bool,
+    pub wrap: bool,
+    pub whole_file: bool,
+}
+
+impl Default for DiffPrefs {
+    fn default() -> DiffPrefs {
+        DiffPrefs {
+            highlight: 2,
+            side_by_side: false,
+            hide_whitespace: true,
+            wrap: false,
+            whole_file: false,
+        }
+    }
+}
+
+impl DiffPrefs {
+    /// What the options button says: "Characters · whitespace hidden".
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let mut parts = vec![["Lines", "Words", "Characters"][self.highlight.min(2)].to_owned()];
+        if self.side_by_side {
+            parts.push("side by side".to_owned());
+        }
+        if self.hide_whitespace {
+            parts.push("whitespace hidden".to_owned());
+        }
+        if self.wrap {
+            parts.push("wrapped".to_owned());
+        }
+        if self.whole_file {
+            parts.push("whole file".to_owned());
+        }
+        parts.join(" · ")
     }
 }
 
@@ -612,6 +757,13 @@ pub struct Prefs {
     /// Project id to category, when it is not the search root.
     pub assignments: BTreeMap<String, String>,
     pub hidden: Vec<String>,
+    /// The project list shows every project, not only the changed ones.
+    pub show_all: bool,
+    /// Groups of the full list that are folded, by name.
+    pub folded: Vec<String>,
+    pub diff: DiffPrefs,
+    /// Where an issue key opens: `https://acme.atlassian.net/browse/{key}`.
+    pub issue_url: Option<String>,
 }
 
 impl Default for Prefs {
@@ -626,6 +778,10 @@ impl Default for Prefs {
             categories: Vec::new(),
             assignments: BTreeMap::new(),
             hidden: Vec::new(),
+            show_all: false,
+            folded: Vec::new(),
+            diff: DiffPrefs::default(),
+            issue_url: None,
         }
     }
 }
@@ -681,6 +837,15 @@ impl Prefs {
 
     pub fn toggle_hidden(&mut self, id: &str) {
         toggle(&mut self.hidden, id);
+    }
+
+    #[must_use]
+    pub fn is_folded(&self, group: &str) -> bool {
+        self.folded.iter().any(|g| g == group)
+    }
+
+    pub fn toggle_folded(&mut self, group: &str) {
+        toggle(&mut self.folded, group);
     }
 
     /// Every category, the largest first: those in use, then the user's empty
@@ -790,6 +955,7 @@ mod tests {
             latest_tag: None,
             commits_since_tag: 0,
             remote: None,
+            default_branch: None,
         }
     }
 
@@ -929,5 +1095,45 @@ mod tests {
         let old = br#"{"version":1,"projects":"another shape"}"#;
         assert_eq!(parse_cache(old, &roots).unwrap(), None);
         assert!(parse_cache(b"{not json", &roots).is_err());
+    }
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    #[test]
+    fn diff_options_sum_up_and_read_old_configs() {
+        assert_eq!(
+            DiffPrefs::default().summary(),
+            "Characters · whitespace hidden"
+        );
+        let d = DiffPrefs {
+            highlight: 0,
+            side_by_side: true,
+            hide_whitespace: false,
+            wrap: true,
+            whole_file: false,
+        };
+        assert_eq!(d.summary(), "Lines · side by side · wrapped");
+        let prefs: Prefs = serde_json::from_slice(br#"{"diff":{"highlight":1}}"#).unwrap();
+        assert_eq!(prefs.diff.highlight, 1);
+        assert!(prefs.diff.hide_whitespace);
+        assert!(!prefs.show_all);
+    }
+
+    #[test]
+    fn files_show_one_file_of_the_patch() {
+        let patch = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-x\n+y\n\
+diff --git a/b.ts b/b.ts\n--- a/b.ts\n+++ b/b.ts\n@@ -1 +1 @@\n-1\n+2\n";
+        let files = Files::new(Vec::new(), Ok(patch.to_owned()), "Diff");
+        let Diff::Patch(b) = files.diff_of("b.ts") else {
+            panic!("a patch")
+        };
+        assert!(b.starts_with("diff --git a/b.ts"));
+        assert!(!b.contains("a.ts"));
+        assert!(matches!(files.diff_of("c.ts"), Diff::Failed(_)));
+        let failed = Files::new(Vec::new(), Err("no git".into()), "Diff");
+        assert!(matches!(failed.diff_of("a.ts"), Diff::Failed(e) if e == "no git"));
     }
 }

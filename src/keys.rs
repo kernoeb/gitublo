@@ -7,20 +7,9 @@ use nsh_core::element::desktop::{MenuItem, set_application_menu};
 use nsh_core::prelude::*;
 
 use crate::Ctx;
-use crate::dashboard::Filter;
 use crate::merge_requests::{of_branch, open_in_browser};
 use crate::style::{BG, DIM, FG, FG2, FIELD, MONO, c, white_a};
 use crate::widgets::{label, section};
-
-/// The sidebar views that `mod+1` to `mod+6` pick, in their order.
-pub const VIEWS: [Filter; 6] = [
-    Filter::All,
-    Filter::Changes,
-    Filter::NotPushed,
-    Filter::MergeRequests,
-    Filter::Behind,
-    Filter::Idle,
-];
 
 /// Every shortcut, as the help lists them: keys (`|` between two that do
 /// the same), then what they do.
@@ -30,12 +19,31 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             (
                 "mod+k",
-                "Search everything. On the list, it filters the table too",
+                "Find a project, branch, merge request, commit or action",
             ),
+            ("alt+mod+1", "Show the projects with changes"),
+            ("alt+mod+2", "Show all projects"),
             ("mod+r", "Refresh now"),
-            ("mod+1", "Pick a view, 1 to 6"),
-            ("mod+o", "Open the merge request, or the project online"),
             ("mod+/", "Show these shortcuts"),
+        ],
+    ),
+    (
+        "Project",
+        &[
+            ("mod+1", "Filter branches and merge requests"),
+            ("mod+2", "Filter commits"),
+            ("mod+3", "Filter files"),
+            ("up|down", "Move in the list you used last"),
+            ("shift+mod+m", "Open or close the merge request"),
+            ("shift+mod+f", "Show the worktree's folder"),
+            ("mod+i", "Open the issue"),
+            (
+                "mod+o",
+                "Open the merge request, or the project, in the browser",
+            ),
+            ("alt+mod+d", "Diff options"),
+            ("shift+mod+d", "Unified or side by side diff"),
+            ("escape", "Close the menu or the merge request"),
         ],
     ),
     (
@@ -48,30 +56,13 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("escape", "Close the search"),
         ],
     ),
-    (
-        "Project list",
-        &[
-            ("up|down", "Move the selection"),
-            ("enter|mod+down", "Open the selected project"),
-        ],
-    ),
-    (
-        "Project",
-        &[
-            ("escape|mod+[", "Back to all projects"),
-            ("up|down", "Previous or next commit"),
-            ("shift+mod+m", "Changes or merge request"),
-            ("shift+mod+w", "Next worktree"),
-            ("shift+mod+d", "Split or unified diff"),
-            ("mod+l", "Lines, words or characters"),
-        ],
-    ),
 ];
 
 /// The menu bar: the platform's usual menus, and the app's few commands.
 pub fn menu(ctx: &Ctx) {
     let palette = ctx.palette;
     let refresh = ctx.clone();
+    let (changed, all) = (ctx.clone(), ctx.clone());
     let help = ctx.help;
     set_application_menu(vec![
         MenuItem::submenu(
@@ -97,7 +88,7 @@ pub fn menu(ctx: &Ctx) {
                 MenuItem::role(MenuRole::Paste),
                 MenuItem::role(MenuRole::SelectAll),
                 MenuItem::separator(),
-                MenuItem::new("Search…")
+                MenuItem::new("Find…")
                     .shortcut("mod+k")
                     .on_select(move || palette.update(|p| *p = !*p)),
             ],
@@ -105,6 +96,13 @@ pub fn menu(ctx: &Ctx) {
         MenuItem::submenu(
             "View",
             [
+                MenuItem::new("Projects with changes")
+                    .shortcut("alt+mod+1")
+                    .on_select(move || crate::sidebar::set_show_all(&changed, false)),
+                MenuItem::new("All projects")
+                    .shortcut("alt+mod+2")
+                    .on_select(move || crate::sidebar::set_show_all(&all, true)),
+                MenuItem::separator(),
                 MenuItem::new("Refresh now")
                     .shortcut("mod+r")
                     .on_select(move || refresh.refresh_all()),
@@ -127,30 +125,11 @@ pub fn menu(ctx: &Ctx) {
     ]);
 }
 
-/// The keys of the whole app, bound once in the root.
+/// The keys of the whole app, bound once in the root. The project screen
+/// binds its own.
 pub fn bind(ctx: &Ctx) {
-    for (i, view) in VIEWS.into_iter().enumerate() {
-        let ctx = ctx.clone();
-        on_key(&format!("mod+{}", i + 1), move |_| {
-            ctx.open.set(None);
-            ctx.filter.set(view.clone());
-        });
-    }
     let help = ctx.help;
     on_key("shift+mod+/", move |_| help.update(|h| *h = !*h));
-    let back = ctx.open;
-    on_key("mod+[", move |_| back.set(None));
-    let open = ctx.clone();
-    // The project screen binds its own: it knows the worktree on show.
-    on_key("mod+o", move |_| {
-        if open.open.get_untracked().is_some() {
-            return;
-        }
-        let id = open.selected_id();
-        if let Some(p) = id.and_then(|id| open.project(&id)) {
-            open_online(&open, &p, None);
-        }
-    });
 }
 
 thread_local! {
@@ -244,7 +223,7 @@ pub fn help_overlay(ctx: &Ctx) -> AnyElement {
                                             .font_family(MONO)
                                             .text_size(px(12.0))
                                             .text_color(c(FG))
-                                            .w(px(130.0)),
+                                            .w(px(150.0)),
                                         )
                                         .child(label(*what, 13.0, FG2))
                                 })
@@ -264,7 +243,7 @@ pub fn help_overlay(ctx: &Ctx) -> AnyElement {
                 .on_press(move || help.set(false))
                 .child(
                     view()
-                        .w(px(480.0))
+                        .w(px(560.0))
                         .p(px(22.0))
                         .gap(px(18.0))
                         .rounded(px(12.0))

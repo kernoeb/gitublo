@@ -64,6 +64,16 @@ pub fn parse_conventional(line: &str) -> Conventional {
 /// Returns the names from `Co-Authored-By:` trailers, in order, without the email.
 #[must_use]
 pub fn co_authors(body: &str) -> Vec<String> {
+    co_author_entries(body)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect()
+}
+
+/// The name and email of each `Co-Authored-By:` trailer, in order. The email
+/// is empty when the trailer has none.
+#[must_use]
+pub fn co_author_entries(body: &str) -> Vec<(String, String)> {
     body.lines()
         .filter_map(|l| {
             let l = l.trim();
@@ -71,12 +81,16 @@ pub fn co_authors(body: &str) -> Vec<String> {
             if !key.trim().eq_ignore_ascii_case("co-authored-by") {
                 return None;
             }
-            let name = match value.find('<') {
-                Some(i) => &value[..i],
-                None => value,
+            let (name, email) = match value.find('<') {
+                Some(i) => {
+                    let rest = &value[i + 1..];
+                    let email = rest.split('>').next().unwrap_or_default();
+                    (&value[..i], email.trim())
+                }
+                None => (value, ""),
             };
             let name = name.trim();
-            (!name.is_empty()).then(|| name.to_string())
+            (!name.is_empty()).then(|| (name.to_string(), email.to_string()))
         })
         .collect()
 }
@@ -134,5 +148,13 @@ mod tests {
     fn co_author_names_in_order() {
         let body = "Body text.\n\nCo-Authored-By: Claude Opus <noreply@anthropic.com>\nco-authored-by: Jane Doe <jane@x.org>\nSigned-off-by: Bob <b@x>\n";
         assert_eq!(co_authors(body), vec!["Claude Opus", "Jane Doe"]);
+        assert_eq!(
+            co_author_entries(body)[1],
+            ("Jane Doe".to_string(), "jane@x.org".to_string())
+        );
+        assert_eq!(
+            co_author_entries("Co-authored-by: No Mail"),
+            vec![("No Mail".to_string(), String::new())]
+        );
     }
 }

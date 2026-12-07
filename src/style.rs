@@ -6,7 +6,6 @@ use nsh_core::prelude::*;
 
 pub const BG: u32 = 0x1b_1c_20;
 pub const CHROME: u32 = 0x18_19_1c;
-pub const TABLE: u32 = 0x1e_1f_24;
 pub const FIELD: u32 = 0x20_21_26;
 pub const FG: u32 = 0xe6_e6_ea;
 pub const FG2: u32 = 0xc7_c8_cf;
@@ -16,7 +15,20 @@ pub const ACCENT: u32 = 0x5b_8c_ff;
 pub const GREEN: u32 = 0x3f_b9_50;
 pub const AMBER: u32 = 0xe3_a3_3b;
 pub const RED: u32 = 0xf2_6d_6d;
-pub const PURPLE: u32 = 0xa3_7b_f0;
+/// Text of a row that is not selected.
+pub const FG3: u32 = 0xd6_d7_dd;
+/// Counts and second lines.
+pub const GREY: u32 = 0x7c_7d_86;
+/// Headings and hints in key caps.
+pub const FAINT: u32 = 0x6f_70_7a;
+/// A soft link or "running" word.
+pub const LINK: u32 = 0x8f_ae_e8;
+/// Merged branches: muted, not alarming.
+pub const MERGED: u32 = 0xa9_9b_d6;
+/// The merge request panel, a step above the window.
+pub const PANEL: u32 = 0x1f_20_25;
+/// Menus over the window.
+pub const MENU: u32 = 0x25_26_2b;
 
 pub const MONO: &str = "Menlo";
 
@@ -38,17 +50,37 @@ pub fn hairline() -> AdaptiveColor {
     white_a(0.07)
 }
 
-/// The fill of a conventional-commit type tag.
+/// The soft colour of a conventional-commit type word.
 pub fn tag_color(kind: &str) -> u32 {
     match kind {
-        "feat" => 0x2f_8f_4e,
-        "fix" => 0xc0_42_3f,
-        "refactor" => 0x2b_7c_78,
-        "docs" => 0x3a_6f_d0,
-        "test" => 0x8a_5c_c2,
-        "perf" => 0xa3_5d_2a,
-        _ => 0x5c_5f_6b,
+        "feat" => 0x6f_bf_84,
+        "fix" => 0xe0_7a_7a,
+        "perf" => 0xd2_9a_62,
+        "test" => 0xa9_9b_d6,
+        "docs" => 0x8f_ae_e8,
+        "refactor" => 0x6f_b8_b2,
+        _ => DIM,
     }
+}
+
+/// A commit type in at most 5 letters: "refactor" gives "refac".
+pub fn short_type(kind: &str) -> String {
+    match kind {
+        "refactor" => "refac".to_owned(),
+        "revert" => "revrt".to_owned(),
+        _ => kind.chars().take(5).collect(),
+    }
+}
+
+/// A colour per person, stable across runs, for initials without a picture.
+pub fn person_color(name: &str) -> u32 {
+    const COLORS: [u32; 6] = [
+        0x55_60_7a, 0x7a_55_60, 0x4f_6e_5a, 0x6b_5a_8a, 0x8a_6a_4a, 0x4a_6f_80,
+    ];
+    let hash = name
+        .bytes()
+        .fold(5381u32, |h, b| h.wrapping_mul(33) ^ u32::from(b));
+    COLORS[hash as usize % COLORS.len()]
 }
 
 /// A muted colour per project, stable across runs.
@@ -99,6 +131,25 @@ pub fn ago(time: i64) -> String {
     }
 }
 
+/// "now", "5m", "6h", "2d", "3w": for dense lists.
+pub fn ago_short(time: i64) -> String {
+    let s = (now() - time).max(0);
+    match s {
+        0..60 => "now".into(),
+        60..3600 => format!("{}m", s / 60),
+        3600..86_400 => format!("{}h", s / 3600),
+        86_400..1_209_600 => format!("{}d", s / 86_400),
+        1_209_600..31_536_000 => format!("{}w", s / 604_800),
+        _ => format!("{}y", s / 31_536_000),
+    }
+}
+
+/// "6 December, 21:14", in local time.
+pub fn date_time(time: i64) -> String {
+    let (h, m) = gitublo_core::local_hour_minute(time);
+    format!("{}, {h:02}:{m:02}", day_name(time))
+}
+
 /// "2 min ago", "yesterday".
 pub fn ago_long(time: i64) -> String {
     match ago(time).as_str() {
@@ -118,6 +169,19 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
 
 /// The day heading of a commit: "Today", "Yesterday", "5 December".
 pub fn day_label(time: i64) -> String {
+    let day = gitublo_core::local_day(time);
+    let today = gitublo_core::local_day(now());
+    if day == today {
+        return "Today".into();
+    }
+    if day == today - 1 {
+        return "Yesterday".into();
+    }
+    day_name(time)
+}
+
+/// "5 December", in local time.
+pub fn day_name(time: i64) -> String {
     const MONTHS: [&str; 12] = [
         "January",
         "February",
@@ -133,13 +197,6 @@ pub fn day_label(time: i64) -> String {
         "December",
     ];
     let day = gitublo_core::local_day(time);
-    let today = gitublo_core::local_day(now());
-    if day == today {
-        return "Today".into();
-    }
-    if day == today - 1 {
-        return "Yesterday".into();
-    }
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
     let z = day + 719_468;
     let era = z.div_euclid(146_097);

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use gix::bstr::ByteSlice;
 use gix::revision::walk::{CommitTimeOrder, Sorting};
 
-use crate::commits::{co_authors, parse_conventional};
+use crate::commits::{co_author_entries, parse_conventional};
 use crate::{Commit, Error};
 
 fn err(path: &Path, what: &str, e: impl std::fmt::Display) -> Error {
@@ -35,9 +35,11 @@ pub(crate) fn to_commit(c: &gix::Commit<'_>) -> Option<Commit> {
         .unwrap_or_default();
     let conv = parse_conventional(&subject);
     let mut authors = vec![author.name.trim().to_str_lossy().into_owned()];
-    for name in co_authors(&body) {
+    let mut emails = vec![author.email.trim().to_str_lossy().into_owned()];
+    for (name, email) in co_author_entries(&body) {
         if !authors.contains(&name) {
             authors.push(name);
+            emails.push(email);
         }
     }
     let sha = c.id.to_string();
@@ -48,7 +50,10 @@ pub(crate) fn to_commit(c: &gix::Commit<'_>) -> Option<Commit> {
         scope: conv.scope,
         subject: conv.subject,
         authors,
+        emails,
         time,
+        body: body.trim().to_owned(),
+        is_merge: c.parent_ids().nth(1).is_some(),
     })
 }
 
