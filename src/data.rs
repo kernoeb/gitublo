@@ -73,32 +73,65 @@ pub enum Event {
     Changed(Box<Project>),
     /// This project's folder is gone, or is no longer a repository.
     Removed(String),
+    /// The user added this project while the loader ran: it is watched now.
+    Added(Box<Project>),
 }
 
-/// Starts the loader thread: discovery, a parallel load sent as one list,
-/// then the watcher, which reloads a project when it changes.
+/// What the loader thread hears: the watcher's changes, and the user's edits
+/// of the project list.
+enum Msg {
+    Changed(String),
+    Add(Box<Project>),
+    Forget(String),
+}
+
+/// Tells a running loader that the user added or removed a project, so it
+/// watches it or stops. Messages sent during the scan wait for its end.
+#[derive(Clone)]
+pub struct Loader(std::sync::mpsc::Sender<Msg>);
+
+impl Loader {
+    pub fn add(&self, p: Project) {
+        let _ = self.0.send(Msg::Add(Box::new(p)));
+    }
+
+    pub fn forget(&self, id: &str) {
+        let _ = self.0.send(Msg::Forget(id.to_owned()));
+    }
+}
+
+/// Starts the loader thread: discovery under `roots`, the `extra` projects
+/// the user added one by one, a parallel load sent as one list, then the
+/// watcher, which reloads a project when it changes.
 /// Drop the receiver to stop it.
 #[must_use]
 pub fn start(
     roots: Vec<PathBuf>,
+    extra: Vec<PathBuf>,
     options: ScanOptions,
     store: Arc<CacheStore>,
-) -> UnboundedReceiver<Event> {
+) -> (UnboundedReceiver<Event>, Loader) {
     let (tx, rx) = unbounded_channel();
+    let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+    let loader = Loader(msg_tx.clone());
     let spawned = std::thread::Builder::new()
         .name("gitublo-loader".into())
-        .spawn(move || run_loader(&roots, &options, &store, &tx));
+        .spawn(move || run_loader(&roots, &extra, &options, &store, &tx, (msg_tx, msg_rx)));
     if let Err(e) = spawned {
         log::error!("cannot start the loader thread: {e}");
     }
-    rx
+    (rx, loader)
 }
+
+type Mailbox = (std::sync::mpsc::Sender<Msg>, std::sync::mpsc::Receiver<Msg>);
 
 fn run_loader(
     roots: &[PathBuf],
+    extra: &[PathBuf],
     options: &ScanOptions,
     store: &CacheStore,
     tx: &UnboundedSender<Event>,
+    mailbox: Mailbox,
 ) {
     let named: Vec<(PathBuf, String)> = roots
         .iter()
@@ -117,7 +150,14 @@ fn run_loader(
             .max_by_key(|(r, _)| r.as_os_str().len())
             .map(|(_, n)| n.clone())
     };
-    let paths = gitublo_core::discover(roots, options.depth);
+    let mut paths = gitublo_core::discover(roots, options.depth);
+    paths.extend(
+        extra
+            .iter()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())),
+    );
+    paths.sort();
+    paths.dedup();
 
     // As many workers as CPUs: one per project would start hundreds of git processes at once.
     let workers = std::thread::available_parallelism()
@@ -158,7 +198,7 @@ fn run_loader(
         return;
     }
     release_free_memory();
-    watch(options, store, tx, projects, &all);
+    watch(options, store, tx, projects, &all, mailbox);
 }
 
 /// Reloads a project each time the watcher says it changed, and sends it.
@@ -168,10 +208,10 @@ fn watch(
     tx: &UnboundedSender<Event>,
     mut projects: HashMap<String, Project>,
     all: &[Project],
+    (msg_tx, msg_rx): Mailbox,
 ) {
-    let (id_tx, id_rx) = std::sync::mpsc::channel::<String>();
     let mut watcher = match Watcher::new(DEBOUNCE, move |id| {
-        let _ = id_tx.send(id);
+        let _ = msg_tx.send(Msg::Changed(id));
     }) {
         Ok(w) => w,
         Err(e) => {
@@ -184,10 +224,26 @@ fn watch(
     }
     // Ends when the UI drops its receiver: it does so when the folders change.
     loop {
-        let id = match id_rx.recv_timeout(std::time::Duration::from_secs(1)) {
-            Ok(id) => id,
+        let msg = match msg_rx.recv_timeout(std::time::Duration::from_secs(1)) {
+            Ok(msg) => msg,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !tx.is_closed() => continue,
             Err(_) => break,
+        };
+        let id = match msg {
+            Msg::Changed(id) => id,
+            Msg::Add(p) => {
+                projects.insert(p.id.clone(), (*p).clone());
+                if tx.send(Event::Added(p)).is_err() {
+                    break;
+                }
+                save_and_watch(store, &mut watcher, &projects);
+                continue;
+            }
+            Msg::Forget(id) => {
+                projects.remove(&id);
+                save_and_watch(store, &mut watcher, &projects);
+                continue;
+            }
         };
         let Some(old) = projects.get(&id) else {
             continue;
@@ -217,6 +273,15 @@ fn watch(
         if worktrees_moved && let Err(e) = watcher.set_projects(&all) {
             log::warn!("watch: {e}");
         }
+    }
+}
+
+fn save_and_watch(store: &CacheStore, watcher: &mut Watcher, projects: &HashMap<String, Project>) {
+    let mut all: Vec<Project> = projects.values().cloned().collect();
+    all.sort_by(|a, b| a.path.cmp(&b.path));
+    store.save_projects(&all);
+    if let Err(e) = watcher.set_projects(&all) {
+        log::warn!("watch: {e}");
     }
 }
 
@@ -394,7 +459,11 @@ fn release_free_memory() {
 }
 
 /// Loads one project. A panic is caught, so it costs this project only.
-fn load(path: &Path, hosts: &Hosts) -> Result<Project, String> {
+///
+/// # Errors
+///
+/// When `path` is not a repository, or git cannot read it.
+pub fn load(path: &Path, hosts: &Hosts) -> Result<Project, String> {
     std::panic::catch_unwind(|| gitublo_core::load_project_with(path, hosts))
         .map_err(|_| "loading the project panicked".to_owned())?
         .map_err(|e| e.to_string())
@@ -529,6 +598,8 @@ pub fn load_commit_diff(worktree: &Path, sha: &str) -> Diff {
 pub struct Prefs {
     /// Folders to search for repositories. Empty until the user chooses some.
     pub roots: Vec<PathBuf>,
+    /// Repositories the user added one by one, wherever they are.
+    pub projects: Vec<PathBuf>,
     /// How many folders down the search goes.
     pub depth: usize,
     /// Self-hosted GitLab servers, by host name.
@@ -547,6 +618,7 @@ impl Default for Prefs {
     fn default() -> Prefs {
         Prefs {
             roots: Vec::new(),
+            projects: Vec::new(),
             depth: DEPTH,
             gitlab_hosts: Vec::new(),
             github_hosts: Vec::new(),
@@ -562,7 +634,35 @@ impl Prefs {
     pub fn category<'a>(&'a self, p: &'a Project) -> &'a str {
         self.assignments
             .get(&p.id)
-            .map_or(p.root.as_str(), String::as_str)
+            .map_or_else(|| default_category(p), String::as_str)
+    }
+
+    /// The projects the user added one by one, `~` expanded.
+    #[must_use]
+    pub fn added_projects(&self) -> Vec<PathBuf> {
+        self.projects.iter().map(|p| expand_home(p)).collect()
+    }
+
+    /// Whether the user added the project at `path` one by one.
+    #[must_use]
+    pub fn is_added(&self, path: &Path) -> bool {
+        self.projects.iter().any(|p| expand_home(p) == path)
+    }
+
+    /// Keeps `path` in the list of added projects, under `~` when it is in
+    /// the home folder, so the config reads the same on another machine.
+    pub fn add_project(&mut self, path: &Path) {
+        if !self.is_added(path) {
+            self.projects.push(with_tilde(path));
+        }
+    }
+
+    /// Forgets the added project at `path`, and the user's marks on it.
+    pub fn remove_project(&mut self, path: &Path, id: &str) {
+        self.projects.retain(|p| expand_home(p) != path);
+        self.favourites.retain(|f| f != id);
+        self.hidden.retain(|h| h != id);
+        self.assignments.remove(id);
     }
 
     #[must_use]
@@ -583,8 +683,8 @@ impl Prefs {
         toggle(&mut self.hidden, id);
     }
 
-    /// Every category, sorted: the search roots, the user's, and those in use.
-    /// Names that differ only in case are listed once.
+    /// Every category, the largest first: those in use, then the user's empty
+    /// ones. Names that differ only in case are listed once.
     #[must_use]
     pub fn all_categories(&self, projects: &[Project]) -> Vec<String> {
         let mut all: Vec<String> = projects
@@ -596,7 +696,32 @@ impl Prefs {
         // The sort keeps equal keys in order, so the first spelling met stays.
         all.sort_by_key(|c| c.to_lowercase());
         all.dedup_by(|a, b| a.to_lowercase() == b.to_lowercase());
+        let size = |c: &str| {
+            projects
+                .iter()
+                .filter(|p| self.category(p).eq_ignore_ascii_case(c))
+                .count()
+        };
+        all.sort_by_key(|c| std::cmp::Reverse(size(c)));
         all
+    }
+}
+
+/// The category of projects with no server to name.
+pub const LOCAL_ONLY: &str = "Local only";
+
+/// A project's category when the user chose none: the host of its `origin`.
+#[must_use]
+pub fn default_category(p: &Project) -> &str {
+    p.remote.as_ref().map_or(LOCAL_ONLY, |r| r.host.as_str())
+}
+
+/// "/Users/me/code/x" gives "~/code/x"; a path outside the home folder stays.
+fn with_tilde(path: &Path) -> PathBuf {
+    let home = home();
+    match path.strip_prefix(&home) {
+        Ok(rest) if !home.as_os_str().is_empty() => PathBuf::from("~").join(rest),
+        _ => path.to_path_buf(),
     }
 }
 
@@ -689,17 +814,78 @@ mod tests {
         assert_eq!(list[1].branch, "dev");
     }
 
+    fn on(id: &str, url: &str) -> Project {
+        Project {
+            remote: gitublo_core::parse_remote(url),
+            ..project(id, "main")
+        }
+    }
+
     #[test]
     fn categories_differing_in_case_are_listed_once() {
-        let mut a = project("a", "main");
-        a.root = "Projects".into();
-        let mut b = project("b", "main");
-        b.root = "projects".into();
         let prefs = Prefs {
             categories: vec!["PROJECTS".into(), "Tools".into()],
+            assignments: BTreeMap::from([
+                ("a".to_owned(), "Projects".to_owned()),
+                ("b".to_owned(), "projects".to_owned()),
+            ]),
             ..Prefs::default()
         };
+        let (a, b) = (project("a", "main"), project("b", "main"));
         assert_eq!(prefs.all_categories(&[a, b]), ["Projects", "Tools"]);
+    }
+
+    #[test]
+    fn the_default_category_is_the_origin_host() {
+        let gitlab = on("a", "git@gitlab.example.com:acme/shop.git");
+        let github = on("b", "https://GitHub.com/acme/site");
+        let other = on("c", "ssh://git@code.acme.test:2222/tools/cli.git");
+        let local = on("d", "/srv/git/notes.git");
+        let none = project("e", "main");
+        assert_eq!(default_category(&gitlab), "gitlab.example.com");
+        assert_eq!(default_category(&github), "github.com");
+        assert_eq!(default_category(&other), "code.acme.test");
+        assert_eq!(default_category(&local), LOCAL_ONLY);
+        assert_eq!(default_category(&none), LOCAL_ONLY);
+
+        // A category set by hand wins; the largest category comes first, and
+        // the user's empty ones still show.
+        let github2 = on("f", "git@github.com:acme/api.git");
+        let prefs = Prefs {
+            categories: vec!["Archive".into()],
+            assignments: BTreeMap::from([("c".to_owned(), "Tools".to_owned())]),
+            ..Prefs::default()
+        };
+        assert_eq!(prefs.category(&other), "Tools");
+        let all = [gitlab, github, other, local, none, github2];
+        assert_eq!(
+            prefs.all_categories(&all),
+            [
+                "github.com",
+                LOCAL_ONLY,
+                "gitlab.example.com",
+                "Tools",
+                "Archive"
+            ]
+        );
+    }
+
+    #[test]
+    fn added_projects_are_kept_under_the_home_folder() {
+        let mut prefs = Prefs::default();
+        let inside = home().join("code").join("x");
+        prefs.add_project(&inside);
+        prefs.add_project(&inside);
+        prefs.add_project(Path::new("/srv/git/y"));
+        assert_eq!(
+            prefs.projects,
+            [PathBuf::from("~/code/x"), PathBuf::from("/srv/git/y")]
+        );
+        assert!(prefs.is_added(&inside));
+        prefs.favourites.push("/srv/git/y".into());
+        prefs.remove_project(Path::new("/srv/git/y"), "/srv/git/y");
+        assert_eq!(prefs.added_projects(), [inside]);
+        assert_eq!(prefs.favourites, [] as [String; 0]);
     }
 
     #[test]
@@ -709,12 +895,19 @@ mod tests {
         assert_eq!(prefs.roots, [] as [PathBuf; 0]);
         assert_eq!(prefs.depth, DEPTH);
         assert_eq!(prefs.favourites, ["/r/a"]);
+        assert_eq!(prefs.projects, [] as [PathBuf; 0]);
         let new = br#"{"roots":["~/code","/srv/git"],"depth":2,"gitlab_hosts":["code.acme.test"]}"#;
         let prefs: Prefs = serde_json::from_slice(new).unwrap();
         assert_eq!(prefs.depth, 2);
         assert_eq!(prefs.gitlab_hosts, ["code.acme.test"]);
         assert_eq!(expand_home(&prefs.roots[0]), home().join("code"));
         assert_eq!(expand_home(&prefs.roots[1]), PathBuf::from("/srv/git"));
+        let added = br#"{"roots":[],"projects":["~/notes","/srv/git/tool"]}"#;
+        let prefs: Prefs = serde_json::from_slice(added).unwrap();
+        assert_eq!(
+            prefs.added_projects(),
+            [home().join("notes"), PathBuf::from("/srv/git/tool")]
+        );
     }
 
     #[test]

@@ -1,13 +1,8 @@
-//! Open merge requests (GitLab) and pull requests (GitHub), read with the
-//! official CLIs, `glab` and `gh`. Gitublo never sees a token: the CLIs keep
-//! and send it. Every request is a GET.
+//! Open merge requests (GitLab) and pull requests (GitHub), read from their
+//! REST APIs. Every request is a GET.
 
 use std::fmt::Write as _;
-use std::io::Read;
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::path::{Component, PathBuf};
 
 use serde::Deserialize;
 
@@ -15,10 +10,10 @@ use crate::{MergeRequest, MergeStatus, PipelineStatus, Remote, RemoteKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForgeError {
-    /// No CLI for this kind of remote.
+    /// No API for this kind of remote.
     Unsupported,
     Timeout,
-    /// The CLI failed: no such project, no network, not logged in…
+    /// The request failed: no such project, no network, no token…
     Failed(String),
     /// The answer is not the JSON expected.
     Parse(String),
@@ -27,9 +22,9 @@ pub enum ForgeError {
 impl std::fmt::Display for ForgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ForgeError::Unsupported => f.write_str("no CLI for this remote"),
-            ForgeError::Timeout => f.write_str("the CLI took too long"),
-            ForgeError::Failed(e) => write!(f, "the CLI failed: {e}"),
+            ForgeError::Unsupported => f.write_str("no API for this remote"),
+            ForgeError::Timeout => f.write_str("the server took too long"),
+            ForgeError::Failed(e) => write!(f, "the request failed: {e}"),
             ForgeError::Parse(e) => write!(f, "unexpected answer: {e}"),
         }
     }
@@ -37,16 +32,16 @@ impl std::fmt::Display for ForgeError {
 
 impl std::error::Error for ForgeError {}
 
-/// Where the JSON comes from: the CLIs, or files for tests and screenshots.
+/// Where the JSON comes from: the APIs, or files for tests and screenshots.
 pub trait Api: Sync {
-    /// Whether requests to `host` can work: the CLI is there and logged in.
+    /// Whether requests to `host` can work: there is a token for it.
     fn available(&self, kind: RemoteKind, host: &str) -> bool;
 
     /// The body of a GET on `endpoint`, an API path with its query.
     ///
     /// # Errors
     ///
-    /// When the request fails, times out, or there is no CLI for `kind`.
+    /// When the request fails, times out, or there is no API for `kind`.
     fn get(&self, kind: RemoteKind, host: &str, endpoint: &str) -> Result<Vec<u8>, ForgeError>;
 
     /// Requests made so far, to measure a refresh.
@@ -55,144 +50,7 @@ pub trait Api: Sync {
     }
 }
 
-/// Runs `glab api` and `gh api`.
-pub struct Cli {
-    timeout: Duration,
-    glab: Option<PathBuf>,
-    gh: Option<PathBuf>,
-    calls: AtomicUsize,
-}
-
-impl Cli {
-    #[must_use]
-    pub fn new(timeout: Duration) -> Cli {
-        Cli {
-            timeout,
-            glab: find_program("glab"),
-            gh: find_program("gh"),
-            calls: AtomicUsize::new(0),
-        }
-    }
-
-    fn program(&self, kind: RemoteKind) -> Option<&Path> {
-        match kind {
-            RemoteKind::GitLab => self.glab.as_deref(),
-            RemoteKind::GitHub => self.gh.as_deref(),
-            RemoteKind::Other => None,
-        }
-    }
-
-    fn run(&self, program: &Path, args: &[&str]) -> Result<Vec<u8>, ForgeError> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        // A neutral folder: glab reads the repository of its working folder.
-        let mut child = Command::new(program)
-            .args(args)
-            .current_dir(std::env::temp_dir())
-            .env("GLAB_NO_PROMPT", "1")
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("GH_NO_UPDATE_NOTIFIER", "1")
-            .env("GLAB_CHECK_UPDATE", "false")
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| ForgeError::Failed(e.to_string()))?;
-        // Read while it runs: a full pipe would block the CLI.
-        let mut out = child.stdout.take();
-        let reader = std::thread::spawn(move || {
-            let mut body = Vec::new();
-            if let Some(out) = out.as_mut() {
-                let _ = out.read_to_end(&mut body);
-            }
-            body
-        });
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(ForgeError::Timeout);
-                }
-                Err(e) => return Err(ForgeError::Failed(e.to_string())),
-            }
-        };
-        let body = reader.join().unwrap_or_default();
-        if status.success() {
-            Ok(body)
-        } else {
-            Err(ForgeError::Failed(status.to_string()))
-        }
-    }
-}
-
-impl Api for Cli {
-    fn available(&self, kind: RemoteKind, host: &str) -> bool {
-        let Some(program) = self.program(kind) else {
-            return false;
-        };
-        self.run(program, &["auth", "status", "--hostname", host])
-            .is_ok()
-    }
-
-    fn get(&self, kind: RemoteKind, host: &str, endpoint: &str) -> Result<Vec<u8>, ForgeError> {
-        let program = self.program(kind).ok_or(ForgeError::Unsupported)?;
-        self.run(
-            program,
-            &["api", "--hostname", host, "--method", "GET", endpoint],
-        )
-    }
-
-    fn calls(&self) -> usize {
-        self.calls.load(Ordering::Relaxed)
-    }
-}
-
-/// `name` in the `PATH`, then in the usual install folders: an app started
-/// from the Finder gets a short `PATH` without Homebrew's.
-fn find_program(name: &str) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    dirs.extend(
-        [
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-            "/home/linuxbrew/.linuxbrew/bin",
-            "/snap/bin",
-            "/usr/bin",
-        ]
-        .map(PathBuf::from),
-    );
-    if let Some(home) = home {
-        dirs.push(home.join(".local/bin"));
-        dirs.push(home.join("bin"));
-    }
-    dirs.into_iter()
-        .map(|d| d.join(name))
-        .find(|p| is_executable(p))
-}
-
-fn is_executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
-}
-
-/// Reads JSON files in place of the CLIs: `<dir>/<host>/<endpoint>.json`,
+/// Reads JSON files in place of the APIs: `<dir>/<host>/<endpoint>.json`,
 /// the endpoint without its query and with `%2F` as `/`. A host is available
 /// when its folder exists.
 pub struct Fixture {
@@ -255,8 +113,9 @@ fn json<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, ForgeError> {
     serde_json::from_slice(json_start(body)).map_err(|e| ForgeError::Parse(e.to_string()))
 }
 
-/// The body from its first line that opens JSON: a CLI may print a notice
-/// before it, as glab does for a deprecated variable.
+/// The body from its first line that opens JSON. A CLI prints a notice
+/// before it, as glab does for a deprecated variable, so fixtures saved
+/// from one may have it.
 fn json_start(body: &[u8]) -> &[u8] {
     let mut at = 0;
     for line in body.split_inclusive(|b| *b == b'\n') {

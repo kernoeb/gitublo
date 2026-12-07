@@ -17,3 +17,11 @@ test("scans, opens a project and comes back", async () => {
   await app.press("All projects");
   await app.waitUntil(() => app.texts().some((t) => t.startsWith("Watching ")));
 });
+
+// A folder that does not exist: the drop must not write the config file.
+test("a dropped folder with no repository shows a short message", async () => {
+  const app = await open(".", { width: 1440, height: 900, platform: "macos" });
+  const target = app.texts().includes("Choose folders…") ? "id:choose-folders" : "id:change-folders";
+  await app.dropFiles(target, ["file:///gitublo-test-no-such-folder"]);
+  await app.waitFor("No Git repository in gitublo-test-no-such-folder", { timeout: 10000 });
+});

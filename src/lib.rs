@@ -1,5 +1,6 @@
 //! Gitublo's UI: the dashboard of every repository and the project screen.
 
+mod adding;
 mod dashboard;
 pub mod data;
 mod first_run;
@@ -24,8 +25,9 @@ use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 
-use crate::data::{CacheStore, Event, MergeRequests, Prefs};
-use crate::style::{BG, FG, c, now};
+use crate::data::{CacheStore, Event, Loader, MergeRequests, Prefs};
+use crate::style::{ACCENT, BG, FG, FG2, FIELD, c, ca, now, white_a};
+use crate::widgets::label;
 
 /// The app's UI set (`nsh.json` `"rust"`): what a TSX entry may import from
 /// `gitublo/native`.
@@ -70,7 +72,7 @@ pub(crate) struct Ctx {
     pub filter: Signal<dashboard::Filter>,
     pub query: Signal<String>,
     pub sort: Signal<usize>,
-    /// Open merge requests by project id. Empty for hosts whose CLI is not set up.
+    /// Open merge requests by project id. Empty for hosts without a token.
     pub mrs: Signal<MergeRequests>,
     forge: Sender<forge::Request>,
     /// The current scan's cache, which keeps the merge requests too.
@@ -83,6 +85,15 @@ pub(crate) struct Ctx {
     pub search_field: ElementRef,
     /// The list of shortcuts shows.
     pub help: Signal<bool>,
+    /// The running loader, told of the projects the user adds or removes.
+    loader: Rc<RefCell<Option<Loader>>>,
+    /// A short message at the bottom of the window, gone after a few seconds.
+    pub notice: Signal<Option<String>>,
+    notices: Rc<Cell<u64>>,
+    /// Files are dragged over the window.
+    pub dragging: Signal<bool>,
+    /// A project to select and scroll to once the dashboard shows it.
+    pub reveal: Signal<Option<String>>,
 }
 
 /// A merge request to show when its project opens.
@@ -129,6 +140,19 @@ impl Ctx {
         self.start_scan();
     }
 
+    /// Shows `text` for a few seconds, in place of the message before it.
+    pub fn tell(&self, text: String) {
+        let n = self.notices.get() + 1;
+        self.notices.set(n);
+        self.notice.set(Some(text));
+        let (notice, notices) = (self.notice, self.notices.clone());
+        set_timeout(NOTICE_FOR, move || {
+            if notices.get() == n {
+                notice.set(None);
+            }
+        });
+    }
+
     pub fn selected_id(&self) -> Option<String> {
         self.selected.get_untracked()
     }
@@ -151,7 +175,8 @@ impl Ctx {
         let generation = self.scans.get() + 1;
         self.scans.set(generation);
         let roots = self.roots.get_untracked();
-        if roots.is_empty() {
+        let extra = self.prefs.with_untracked(Prefs::added_projects);
+        if roots.is_empty() && extra.is_empty() {
             return;
         }
         // Small and read before the first frame, so the list and the cards show at once.
@@ -176,7 +201,8 @@ impl Ctx {
             self.mrs.set(mrs);
         });
         let options = self.prefs.with_untracked(data::ScanOptions::of);
-        let mut rx = data::start(roots, options, store);
+        let (mut rx, mailbox) = data::start(roots, extra, options, store);
+        *self.loader.borrow_mut() = Some(mailbox);
         let ctx = self.clone();
         spawn(async move {
             while let Some(first) = rx.recv().await {
@@ -205,6 +231,8 @@ impl Ctx {
         });
     }
 }
+
+const NOTICE_FOR: Duration = Duration::from_secs(4);
 
 /// The root: the dashboard, or a project once one is open.
 #[component]
@@ -242,6 +270,11 @@ pub fn App() -> impl IntoElement {
         selected: signal(None),
         search_field: element_ref(),
         help: signal(false),
+        loader: Rc::new(RefCell::new(None)),
+        notice: signal(None),
+        notices: Rc::new(Cell::new(0)),
+        dragging: signal(false),
+        reveal: signal(None),
     };
     keys::menu(&ctx);
     keys::bind(&ctx);
@@ -275,12 +308,22 @@ pub fn App() -> impl IntoElement {
     let content = move || {
         let ctx = ctx.clone();
         let help = keys::help_overlay(&ctx);
+        let (overlay, notice) = (drop_overlay(&ctx), notice(&ctx));
+        let dragging = ctx.dragging;
+        let on_drop = ctx.clone();
         view()
             .flex_1()
             .bg(c(BG))
             .text_color(c(FG))
+            .on_file_drag_enter(move || dragging.set(true))
+            .on_file_drag_leave(move || dragging.set(false))
+            .on_file_drop(move |e: &FileDropEvent| {
+                dragging.set(false);
+                adding::dropped(&on_drop, &e.uris);
+            })
             .child(dynamic(move || {
-                if ctx.roots.with(Vec::is_empty) {
+                let nothing_added = ctx.prefs.with(|p| p.projects.is_empty());
+                if ctx.roots.with(Vec::is_empty) && nothing_added {
                     return first_run::first_run(&ctx);
                 }
                 match ctx.open.get() {
@@ -288,6 +331,8 @@ pub fn App() -> impl IntoElement {
                     None => dashboard::dashboard(&ctx),
                 }
             }))
+            .child(overlay)
+            .child(notice)
             .child(help)
     };
     let mut bar = TitleBarOptions::default();
@@ -300,6 +345,61 @@ pub fn App() -> impl IntoElement {
         .restore_bounds(true)
         .attributes(attributes)
         .content(content)
+}
+
+/// While files are dragged over the window: a frame over the content, and
+/// what a drop does.
+fn drop_overlay(ctx: &Ctx) -> AnyElement {
+    let dragging = ctx.dragging;
+    dynamic(move || {
+        dragging.get().then(|| {
+            view()
+                .absolute()
+                .top(px(52.0))
+                .left(px(8.0))
+                .right(px(8.0))
+                .bottom(px(8.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(ca(ACCENT, 0.55))
+                .bg(rgb(BG).opacity(0.72))
+                .pointer_events(PointerEvents::None)
+                .child(label(
+                    "Drop a repository, or a folder that holds repositories",
+                    14.0,
+                    FG2,
+                ))
+        })
+    })
+}
+
+/// The message of `ctx.tell`, low in the window.
+fn notice(ctx: &Ctx) -> AnyElement {
+    let notice = ctx.notice;
+    dynamic(move || {
+        notice.get().map(|text| {
+            view()
+                .absolute()
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(20.0))
+                .items_center()
+                .pointer_events(PointerEvents::None)
+                .child(
+                    view()
+                        .py(px(7.0))
+                        .px(px(14.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(white_a(0.10))
+                        .bg(c(FIELD))
+                        .test_id("notice")
+                        .child(label(text, 13.0, FG2)),
+                )
+        })
+    })
 }
 
 fn apply(ctx: &Ctx, events: Vec<Event>, started: Instant) {
@@ -344,6 +444,12 @@ fn apply(ctx: &Ctx, events: Vec<Event>, started: Instant) {
                             Some(old) => *old = p,
                             None => ps.push(p),
                         });
+                }
+                Event::Added(p) => {
+                    let p = *p;
+                    if ctx.project(&p.id).is_none() {
+                        ctx.projects.update(|ps| ps.push(p));
+                    }
                 }
                 Event::Removed(id) => {
                     ctx.last_change.set(Some(now()));

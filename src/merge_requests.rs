@@ -164,7 +164,7 @@ fn detail(m: &MergeRequest) -> View {
     } else {
         let base = origin(&m.url).to_owned();
         // Formulas read "$5 and $6" wrongly, and images would load from the
-        // server without the CLI's login, so they show their text.
+        // server without the user's login, so they show their text.
         let options = MarkdownOptions {
             math: false,
             images: false,

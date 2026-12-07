@@ -52,3 +52,70 @@ fn walk(dir: &Path, depth_left: usize, found: &mut Vec<PathBuf>) {
         }
     }
 }
+
+/// The main worktree of the repository at `path`, canonical.
+///
+/// `path` may be a main worktree, a linked worktree (its main repository is
+/// returned) or the `.git` folder itself. None when it is none of these, and
+/// for a submodule or a bare repository, which have no main worktree to show.
+#[must_use]
+pub fn repository_of(path: &Path) -> Option<PathBuf> {
+    let path = fs::canonicalize(path).ok()?;
+    if path.file_name().is_some_and(|n| n == ".git") && path.is_dir() {
+        return repository_of(path.parent()?);
+    }
+    let dot_git = path.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some(path);
+    }
+    // A linked worktree's `.git` file names its folder under the main `.git`,
+    // and that folder's `commondir` names the main `.git`.
+    let text = fs::read_to_string(&dot_git).ok()?;
+    let git_dir = path.join(text.trim().strip_prefix("gitdir:")?.trim());
+    let common = fs::read_to_string(git_dir.join("commondir")).ok()?;
+    let common = fs::canonicalize(git_dir.join(common.trim())).ok()?;
+    let main = common.parent()?;
+    (common.file_name()? == ".git" && main.join(".git").is_dir()).then(|| main.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn repository_of_resolves_worktrees_and_the_git_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let main = base.join("main");
+        fs::create_dir(&main).unwrap();
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(&main, &["worktree", "add", "-q", "../linked", "-b", "side"]);
+        let plain = base.join("plain");
+        fs::create_dir(&plain).unwrap();
+
+        assert_eq!(repository_of(&main), Some(main.clone()));
+        assert_eq!(repository_of(&main.join(".git")), Some(main.clone()));
+        assert_eq!(repository_of(&base.join("linked")), Some(main.clone()));
+        assert_eq!(repository_of(&plain), None);
+        assert_eq!(repository_of(&base.join("missing")), None);
+    }
+}

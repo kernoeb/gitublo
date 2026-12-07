@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use gitublo_core::{Api, Cli, Fixture, MergeRequest, Project, Remote, RemoteKind};
+use gitublo_core::{Api, Fixture, Http, MergeRequest, Project, Remote, RemoteKind};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::data::CacheStore;
@@ -72,14 +72,14 @@ pub fn refs_moved(old: &Project, new: &Project) -> bool {
 }
 
 /// Starts the forge thread. `GITUBLO_FORGE_FIXTURE=<dir>` reads JSON files
-/// from `dir` in place of the CLIs, for screenshots and tests.
+/// from `dir` in place of the APIs, for screenshots and tests.
 #[must_use]
 pub fn start() -> (Sender<Request>, UnboundedReceiver<Fetched>) {
     let (req_tx, req_rx) = channel();
     let (tx, rx) = unbounded_channel();
     let api: Box<dyn Api + Send> = match std::env::var_os("GITUBLO_FORGE_FIXTURE") {
         Some(dir) => Box::new(Fixture::new(PathBuf::from(dir))),
-        None => Box::new(Cli::new(TIMEOUT)),
+        None => Box::new(Http::new(TIMEOUT)),
     };
     let spawned = std::thread::Builder::new()
         .name("gitublo-forge".into())
@@ -98,6 +98,8 @@ type Results = UnboundedSender<Fetched>;
 struct State {
     /// Hosts known to work, or not, by kind and name.
     hosts: HashMap<(RemoteKind, String), bool>,
+    /// Hosts already said to be off, so the log says it once.
+    told_off: HashSet<(RemoteKind, String)>,
     /// When each project was last read.
     last: HashMap<String, Instant>,
     /// Single projects waiting for their gap to pass.
@@ -107,6 +109,7 @@ struct State {
 fn run(api: &(dyn Api + Send), rx: &Receiver<Request>, tx: &Results) {
     let mut state = State {
         hosts: HashMap::new(),
+        told_off: HashSet::new(),
         last: HashMap::new(),
         waiting: HashMap::new(),
     };
@@ -122,8 +125,9 @@ fn run(api: &(dyn Api + Send), rx: &Receiver<Request>, tx: &Results) {
         match request {
             Some(Request::All(targets, store)) => {
                 state.waiting.clear();
-                // A new round asks again of hosts that did not work: the user may have logged in.
-                state.hosts.retain(|_, ok| *ok);
+                // A new round checks every host again: the user may have logged in,
+                // or the server may have refused a token. A known token costs nothing.
+                state.hosts.clear();
                 refresh(api, &mut state, targets, &store, tx);
             }
             Some(Request::One(target, store)) => {
@@ -171,10 +175,8 @@ fn refresh(
         if let Entry::Vacant(entry) = state.hosts.entry(host) {
             let (kind, name) = entry.key();
             let ok = api.available(*kind, name);
-            if !ok {
-                log::info!(
-                    "merge requests are off for {name}: its CLI is missing or not logged in"
-                );
+            if !ok && state.told_off.insert(entry.key().clone()) {
+                log::info!("merge requests are off for {name}: no token for it");
             }
             entry.insert(ok);
         }

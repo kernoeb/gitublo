@@ -2,12 +2,12 @@
 
 use std::rc::Rc;
 
-use gitublo_core::{MergeStatus, PipelineStatus, Project};
+use gitublo_core::{MergeStatus, PipelineStatus, Project, RemoteKind};
 use nsh_core::element::desktop::{MenuItem, popup_menu, title_bar as window_title_bar};
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 
-use crate::data::{MergeRequests, Prefs};
+use crate::data::{MergeRequests, Prefs, default_category};
 use crate::icons;
 use crate::merge_requests::{local, mr_line, of_branch};
 use crate::style::{
@@ -142,6 +142,7 @@ pub fn dashboard(ctx: &Ctx) -> View {
     });
     let list = element_ref();
     bind_keys(ctx, rows, list);
+    reveal_asked(ctx, rows, list);
     view().flex_1().child(title_bar(ctx, query)).child(
         view()
             .flex_1()
@@ -206,6 +207,56 @@ fn bind_keys(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, list: ElementRef) {
         if !first.replace(false) {
             untracked(|| selected.set(None));
         }
+    });
+}
+
+/// Selects the project `ctx.reveal` names once its row is in the list, and
+/// scrolls to it.
+fn reveal_asked(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, list: ElementRef) {
+    let (asked, projects, selected) = (ctx.reveal, ctx.projects, ctx.selected);
+    effect(move || {
+        let Some(id) = asked.get() else { return };
+        let at =
+            rows.with(|r| projects.with_untracked(|ps| r.iter().position(|i| ps[*i].id == id)));
+        if let Some(at) = at {
+            untracked(|| {
+                selected.set(Some(id));
+                asked.set(None);
+            });
+            reveal(list, at);
+        }
+    });
+}
+
+/// Brings the dashboard to the project `id`: a view that shows it, then
+/// its row selected and in view.
+pub fn show_project(ctx: &Ctx, id: &str) {
+    let shown = ctx.prefs.with_untracked(|pr| {
+        ctx.projects.with_untracked(|ps| {
+            let Some(i) = ps.iter().position(|p| p.id == id) else {
+                return false;
+            };
+            let (f, q, s) = (
+                ctx.filter.get_untracked(),
+                ctx.query.get_untracked(),
+                ctx.sort.get_untracked(),
+            );
+            visible_rows(ps, pr, &MergeRequests::new(), &f, &q, s).contains(&i)
+        })
+    });
+    batch(|| {
+        ctx.open.set(None);
+        if !shown {
+            let hidden = ctx.prefs.with_untracked(|p| p.is_hidden(id));
+            ctx.filter
+                .set(if hidden { Filter::Hidden } else { Filter::All });
+            ctx.query.set(String::new());
+        }
+    });
+    // After the list is drawn again, and after a new view has cleared the selection.
+    let (asked, id) = (ctx.reveal, id.to_owned());
+    set_timeout(std::time::Duration::from_millis(80), move || {
+        asked.set(Some(id.clone()));
     });
 }
 
@@ -438,7 +489,8 @@ fn side_lists(ctx: &Ctx, ps: &[Project], prefs: &Prefs, mrs: &MergeRequests) -> 
         .map(|name| {
             let n = count(Filter::Category(name.clone()));
             let own = prefs.categories.contains(&name);
-            category_row(ctx, name, n, own)
+            let icon = category_icon(&name, ps);
+            category_row(ctx, name, n, own, icon)
         })
         .collect();
     view()
@@ -468,8 +520,23 @@ fn side_lists(ctx: &Ctx, ps: &[Project], prefs: &Prefs, mrs: &MergeRequests) -> 
         .child(new_category(ctx))
 }
 
+/// The mark of the server a category is named after; a folder for the others.
+fn category_icon(name: &str, ps: &[Project]) -> Svg {
+    let kind = ps
+        .iter()
+        .filter_map(|p| p.remote.as_ref())
+        .find(|r| r.host == name)
+        .map(|r| r.kind);
+    match kind {
+        Some(RemoteKind::GitLab) => icons::gitlab(14.0, c(DIM)),
+        Some(RemoteKind::GitHub) => icons::github(14.0, c(DIM)),
+        Some(RemoteKind::Other) => icons::server(14.0, c(DIM)),
+        None => icons::folder(14.0, c(DIM)),
+    }
+}
+
 /// A category in the sidebar; a category of the user's own can be deleted.
-fn category_row(ctx: &Ctx, name: String, n: usize, own: bool) -> View {
+fn category_row(ctx: &Ctx, name: String, n: usize, own: bool, icon: Svg) -> View {
     let filter = ctx.filter;
     let f = Filter::Category(name.clone());
     let selected = f.clone();
@@ -499,7 +566,7 @@ fn category_row(ctx: &Ctx, name: String, n: usize, own: bool) -> View {
             }),
         ]));
     })
-    .child(icons::folder(14.0, c(DIM)))
+    .child(icon)
     .child(label(name, 13.0, FG).flex_1().truncate())
     .child(label(n.to_string(), 12.0, DIM))
 }
@@ -563,17 +630,17 @@ pub fn project_menu(ctx: &Ctx, id: &str) {
         MenuItem::new(label).on_select(move || ctx.edit_prefs(|p| f(p)))
     };
     let id = Rc::<str>::from(id);
-    let root = Rc::<str>::from(p.root.as_str());
+    let default = Rc::<str>::from(default_category(&p));
     let category_items: Vec<MenuItem> = categories
         .into_iter()
         .map(|name| {
-            let (id, root) = (id.clone(), root.clone());
+            let (id, default) = (id.clone(), default.clone());
             let checked = name == current;
             let text = name.clone();
             action(
                 &text,
                 Rc::new(move |p: &mut Prefs| {
-                    if name == *root {
+                    if name == *default {
                         p.assignments.remove(&*id);
                     } else {
                         p.assignments.insert(id.to_string(), name.clone());
@@ -585,6 +652,20 @@ pub fn project_menu(ctx: &Ctx, id: &str) {
         .collect();
     let fav_id = id.clone();
     let hide_id = id.clone();
+    // An added project leaves for good; one found in a searched folder can only hide.
+    let last = if crate::adding::removable(ctx, &p.path) {
+        let ctx = ctx.clone();
+        MenuItem::new("Remove from Gitublo").on_select(move || crate::adding::remove(&ctx, &id))
+    } else {
+        action(
+            if hidden {
+                "Show in the list"
+            } else {
+                "Hide from the list"
+            },
+            Rc::new(move |p: &mut Prefs| p.toggle_hidden(&hide_id)),
+        )
+    };
     // The items act themselves; the answer only says when the menu closed.
     drop(popup_menu(vec![
         action(
@@ -597,14 +678,7 @@ pub fn project_menu(ctx: &Ctx, id: &str) {
         ),
         MenuItem::submenu("Category", category_items),
         MenuItem::separator(),
-        action(
-            if hidden {
-                "Show in the list"
-            } else {
-                "Hide from the list"
-            },
-            Rc::new(move |p: &mut Prefs| p.toggle_hidden(&hide_id)),
-        ),
+        last,
     ]));
 }
 
