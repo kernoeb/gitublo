@@ -1974,6 +1974,39 @@ fn diff_column(ctx: &Ctx, s: Screen) -> View {
         .child(diff_body(ctx, s, diff))
 }
 
+/// What to say for a file patch with no lines to show, or `None` when it has some.
+fn no_lines(patch: &str) -> Option<String> {
+    if patch.lines().any(|l| l.starts_with("@@")) {
+        return None;
+    }
+    let has = |prefix: &str| patch.lines().any(|l| l.starts_with(prefix));
+    let after = |prefix: &str| {
+        patch
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix))
+            .map(|v| v.trim().to_owned())
+    };
+    let text = if has("Binary files ") || has("GIT binary patch") {
+        "Binary file: no text to compare".to_owned()
+    } else if has("rename from ") || has("copy from ") {
+        "Renamed, content unchanged".to_owned()
+    } else if let (Some(old), Some(new)) = (after("old mode "), after("new mode ")) {
+        let short = |m: &str| m.get(m.len().saturating_sub(3)..).unwrap_or(m).to_owned();
+        format!(
+            "Only the file mode changed ({} → {})",
+            short(&old),
+            short(&new)
+        )
+    } else if has("new file mode") || has("deleted file mode") {
+        "Empty file".to_owned()
+    } else if patch.trim().is_empty() {
+        return None;
+    } else {
+        "No changes to show".to_owned()
+    };
+    Some(text)
+}
+
 fn diff_body(ctx: &Ctx, s: Screen, diff: Signal<Load<Diff>>) -> AnyElement {
     let prefs = ctx.prefs;
     // The patch on screen. A reload of the same file only changes this text,
@@ -1981,8 +2014,11 @@ fn diff_body(ctx: &Ctx, s: Screen, diff: Signal<Load<Diff>>) -> AnyElement {
     let patch = signal(None::<SharedString>);
     let others = Rc::new(Cell::new(0u64));
     let body_key = computed(move || {
+        // A patch with nothing to draw (a binary or empty file) shows a line instead.
         let ready = diff.with(|d| match d {
-            Load::Ready(Diff::Patch(text)) => Some(SharedString::from(text.clone())),
+            Load::Ready(Diff::Patch(text)) if no_lines(text).is_none() => {
+                Some(SharedString::from(text.clone()))
+            }
             _ => None,
         });
         if let Some(text) = ready {
@@ -2008,6 +2044,9 @@ fn diff_body(ctx: &Ctx, s: Screen, diff: Signal<Load<Diff>>) -> AnyElement {
                 message(&format!("Binary file · {}", format_size(size)), DIM)
             }
             Some(Load::Ready(Diff::Big(big))) => big_view(big),
+            Some(Load::Ready(Diff::Patch(text))) if no_lines(&text).is_some() => {
+                message(&no_lines(&text).unwrap_or_default(), DIM)
+            }
             Some(Load::Ready(Diff::Patch(_))) | None => view().flex_1().min_h(px(0.0)).child(
                 diff_view()
                     .patch(move || patch.get())
@@ -2295,6 +2334,30 @@ fn bind_keys(ctx: &Ctx, s: Screen) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn patches_with_nothing_to_draw_say_why() {
+        let bin = "diff --git a/.DS_Store b/.DS_Store\nnew file mode 100644\nBinary files /dev/null and b/.DS_Store differ\n";
+        assert_eq!(
+            no_lines(bin).as_deref(),
+            Some("Binary file: no text to compare")
+        );
+        let empty = "diff --git a/x b/x\nnew file mode 100644\nindex 0000000..e69de29\n";
+        assert_eq!(no_lines(empty).as_deref(), Some("Empty file"));
+        let mode = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n";
+        assert_eq!(
+            no_lines(mode).as_deref(),
+            Some("Only the file mode changed (644 → 755)")
+        );
+        let moved = "diff --git a/a b/b\nsimilarity index 100%\nrename from a\nrename to b\n";
+        assert_eq!(
+            no_lines(moved).as_deref(),
+            Some("Renamed, content unchanged")
+        );
+        let text = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n";
+        assert_eq!(no_lines(text), None);
+    }
+
     use super::*;
 
     #[test]
