@@ -346,7 +346,7 @@ fn aside(
             .child(rows)
     });
     view()
-        .w(px(272.0))
+        .w(px(240.0))
         .flex_none()
         .bg(c(CHROME))
         .border_r_1()
@@ -547,7 +547,7 @@ fn history(
         .unwrap_or_default()
     };
     view()
-        .w(px(440.0))
+        .w(px(380.0))
         .flex_none()
         .border_r_1()
         .border_color(hairline())
