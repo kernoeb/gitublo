@@ -76,6 +76,14 @@ pub enum Item {
     Commit(String),
 }
 
+/// The item the user picked, or the default the screen settled on, and the
+/// row it belongs to: a reload of the row keeps it.
+#[derive(Clone, PartialEq, Debug)]
+struct Pick {
+    row: RowKey,
+    item: Item,
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) struct BranchRow {
     pub key: RowKey,
@@ -200,7 +208,9 @@ pub(crate) struct Screen {
     commits: Signal<Load<Rc<Vec<Commit>>>>,
     changes: Signal<Load<Rc<Files>>>,
     base: Signal<Load<Option<BranchBase>>>,
-    item: Signal<Option<Item>>,
+    /// The row the history, changes and base above were loaded for.
+    loaded: Signal<Option<RowKey>>,
+    item: Signal<Option<Pick>>,
     shown: Memo<Option<Item>>,
     item_files: Signal<Load<Rc<Files>>>,
     file: Signal<Option<String>>,
@@ -250,11 +260,13 @@ impl Controls {
                 let first = s
                     .rows
                     .with_untracked(|rows| rows.first().map(|r| r.key.clone()));
-                if let Some(key) = first {
-                    pick_row(s, key);
-                }
+                let Some(row) = first else { return };
+                pick_row(s, row.clone());
                 s.commit_q.set(String::new());
-                s.item.set(Some(Item::Commit(sha.clone())));
+                s.item.set(Some(Pick {
+                    row,
+                    item: Item::Commit(sha.clone()),
+                }));
                 s.reveal.set(Some(sha));
             }
         }
@@ -313,10 +325,21 @@ fn pick_row(s: Screen, key: RowKey) {
 
 fn pick_item(s: Screen, item: Item) {
     batch(|| {
-        s.item.set(Some(item));
+        set_item(s, item);
         s.file.set(None);
         s.pane.set(Pane::History);
     });
+}
+
+/// Picks an item of the row on screen.
+fn set_item(s: Screen, item: Item) {
+    let Some(row) = s
+        .current
+        .with_untracked(|c| c.as_ref().map(|c| c.key.clone()))
+    else {
+        return;
+    };
+    s.item.set(Some(Pick { row, item }));
 }
 
 fn toggle_panel(s: Screen) {
@@ -329,6 +352,7 @@ fn toggle_panel(s: Screen) {
 pub fn project_screen(ctx: &Ctx, id: &str) -> View {
     let s = screen_state(ctx, id);
     load_row(ctx, s, std::time::Instant::now());
+    keep_place(s);
     load_item(s);
     reveal_commit(s);
     bind_keys(ctx, s);
@@ -429,8 +453,9 @@ fn screen_state(ctx: &Ctx, id: &str) -> Screen {
     let commits = signal(Load::<Rc<Vec<Commit>>>::Loading);
     let changes = signal(Load::<Rc<Files>>::Loading);
     let base = signal(Load::<Option<BranchBase>>::Loading);
-    let item = signal(None::<Item>);
-    let shown = default_item(item, key, changes, base, commits);
+    let loaded = signal(None::<RowKey>);
+    let item = signal(None::<Pick>);
+    let shown = shown_item(item, key, loaded, changes, base, commits);
     let pane = ctx.pane;
     let host = computed(move || {
         project.with(|p| {
@@ -450,6 +475,7 @@ fn screen_state(ctx: &Ctx, id: &str) -> Screen {
         commits,
         changes,
         base,
+        loaded,
         item,
         shown,
         item_files: signal(Load::Loading),
@@ -470,38 +496,121 @@ fn screen_state(ctx: &Ctx, id: &str) -> Screen {
     }
 }
 
-/// The item shown: the one picked, else the changes, else the branch, else
-/// its last commit.
-fn default_item(
-    item: Signal<Option<Item>>,
+/// The item shown: the one picked on this row while it is still there, else
+/// the row's default.
+fn shown_item(
+    item: Signal<Option<Pick>>,
     key: Memo<Option<LoadKey>>,
+    loaded: Signal<Option<RowKey>>,
     changes: Signal<Load<Rc<Files>>>,
     base: Signal<Load<Option<BranchBase>>>,
     commits: Signal<Load<Rc<Vec<Commit>>>>,
 ) -> Memo<Option<Item>> {
     computed(move || {
-        if let Some(i) = item.get() {
-            return Some(i);
+        let (row, worktree) = key.with(|k| k.as_ref().map(|k| (k.row.clone(), k.is_worktree)))?;
+        let picked = item.with(|p| p.as_ref().filter(|p| p.row == row).map(|p| p.item.clone()));
+        // Data of the row shown before this one says nothing about this one.
+        if loaded.with(|l| l.as_ref() != Some(&row)) {
+            return picked;
         }
-        // Until the user picks one: the changes, else the branch, else its last commit.
-        let worktree = key.with(|k| k.as_ref().is_some_and(|k| k.is_worktree));
-        if worktree {
-            match changes.get() {
-                Load::Ready(c) if !c.files.is_empty() => return Some(Item::Uncommitted),
-                Load::Loading => return None,
-                _ => {}
-            }
-        }
-        match base.get() {
-            Load::Ready(Some(b)) if b.commits > 0 => return Some(Item::Whole),
+        let changes = changes.with(|c| match c {
+            Load::Ready(f) => Load::Ready(f.files.len()),
+            Load::Loading => Load::Loading,
+            Load::Failed(e) => Load::Failed(e.clone()),
+        });
+        let base = base.with(|b| match b {
+            Load::Ready(b) => Load::Ready(b.as_ref().map_or(0, |b| b.commits)),
+            Load::Loading => Load::Loading,
+            Load::Failed(e) => Load::Failed(e.clone()),
+        });
+        commits.with(|c| {
+            let shas = match c {
+                Load::Ready(list) => Load::Ready(list.iter().map(|c| c.sha.as_str()).collect()),
+                Load::Loading => Load::Loading,
+                Load::Failed(e) => Load::Failed(e.clone()),
+            };
+            choose_item(picked.as_ref(), worktree, &changes, &base, &shas)
+        })
+    })
+}
+
+/// The item a row shows, from what it has loaded: the file count of its
+/// changes, its commits since the default branch and its history.
+fn choose_item(
+    picked: Option<&Item>,
+    worktree: bool,
+    changes: &Load<usize>,
+    base: &Load<u32>,
+    commits: &Load<Vec<&str>>,
+) -> Option<Item> {
+    if let Some(item) = picked
+        && still_there(item, worktree, base, commits)
+    {
+        return Some(item.clone());
+    }
+    if worktree {
+        match changes {
+            Load::Ready(n) if *n > 0 => return Some(Item::Uncommitted),
             Load::Loading => return None,
             _ => {}
         }
-        match commits.get() {
-            Load::Ready(list) => list.first().map(|c| Item::Commit(c.sha.clone())),
-            _ => worktree.then_some(Item::Uncommitted),
+    }
+    match base {
+        Load::Ready(n) if *n > 0 => return Some(Item::Whole),
+        Load::Loading => return None,
+        _ => {}
+    }
+    match commits {
+        Load::Ready(list) => list.first().map(|sha| Item::Commit((*sha).to_owned())),
+        _ => worktree.then_some(Item::Uncommitted),
+    }
+}
+
+/// Whether a picked item is still on its row. A commit beyond the loaded part
+/// of a long history may still be there: only a whole history can say no.
+fn still_there(item: &Item, worktree: bool, base: &Load<u32>, commits: &Load<Vec<&str>>) -> bool {
+    match item {
+        Item::Uncommitted => worktree,
+        Item::Whole => !matches!(base, Load::Ready(0)),
+        Item::Commit(sha) => match commits {
+            Load::Ready(list) if list.len() < data::COMMIT_LIMIT => list.contains(&sha.as_str()),
+            _ => true,
+        },
+    }
+}
+
+/// Keeps the user's place on a reload. The row on screen is remembered as soon
+/// as it shows, and so is the item it settles on: changes that appear later,
+/// or a new commit, do not take the selection away.
+fn keep_place(s: Screen) {
+    effect(move || {
+        if s.row.with(Option::is_none)
+            && let Some(key) = s.current.with(|c| c.as_ref().map(|c| c.key.clone()))
+        {
+            untracked(|| s.row.set(Some(key)));
         }
-    })
+    });
+    keep_item(s.shown, s.loaded, s.key, s.item);
+}
+
+/// Records the item shown as the row's pick once the row's data is in.
+fn keep_item(
+    shown: Memo<Option<Item>>,
+    loaded: Signal<Option<RowKey>>,
+    key: Memo<Option<LoadKey>>,
+    item: Signal<Option<Pick>>,
+) {
+    effect(move || {
+        let Some(shown) = shown.get() else { return };
+        let Some(row) = loaded.get() else { return };
+        if key.with(|k| k.as_ref().map(|k| &k.row) != Some(&row)) {
+            return;
+        }
+        let pick = Pick { row, item: shown };
+        if item.with(|p| p.as_ref() != Some(&pick)) {
+            untracked(|| item.set(Some(pick)));
+        }
+    });
 }
 
 /// Loads the history, the uncommitted changes and the branch's base of the
@@ -521,6 +630,7 @@ fn load_row(ctx: &Ctx, s: Screen, opened: std::time::Instant) {
             *last_row.borrow_mut() = Some(k.row.clone());
             untracked(|| {
                 batch(|| {
+                    s.loaded.set(None);
                     s.commits.set(Load::Loading);
                     s.changes.set(Load::Loading);
                     s.base.set(Load::Loading);
@@ -528,6 +638,7 @@ fn load_row(ctx: &Ctx, s: Screen, opened: std::time::Instant) {
             });
         }
         let (folder, branch, worktree) = (k.folder.clone(), k.branch.clone(), k.is_worktree);
+        let row = k.row.clone();
         let latest = generation.clone();
         let remote = untracked(|| {
             s.project
@@ -579,6 +690,7 @@ fn load_row(ctx: &Ctx, s: Screen, opened: std::time::Instant) {
                     Some(Err(e)) => Load::Failed(e),
                     None => Load::Failed(String::new()),
                 });
+                s.loaded.set(Some(row));
             });
             if !timed.replace(true) {
                 log::info!(
@@ -1537,6 +1649,7 @@ fn commit_detail(ctx: &Ctx, s: Screen, sha: &str) -> View {
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(10.0))
                 .child(label(date_time(cm.time), 11.0, FAINT))
@@ -2099,7 +2212,7 @@ fn move_in_list(s: Screen, pane: Pane, mv: Move) {
                 }
             }
             batch(|| {
-                s.item.set(Some(item));
+                set_item(s, item);
                 s.file.set(None);
             });
         }
@@ -2203,6 +2316,193 @@ mod tests {
         assert_eq!(first_name("Ann Author, Bea Builder"), "Ann");
         assert_eq!(capitalise("suggest products"), "Suggest products");
         assert_eq!(capitalise(""), "");
+    }
+
+    fn commit(sha: &str) -> Item {
+        Item::Commit(sha.to_owned())
+    }
+
+    #[test]
+    fn a_picked_commit_stays_when_changes_appear() {
+        let history = Load::Ready(vec!["b2", "a1"]);
+        let picked = commit("a1");
+        let chosen = choose_item(
+            Some(&picked),
+            true,
+            &Load::Ready(3),
+            &Load::Ready(2),
+            &history,
+        );
+        assert_eq!(chosen, Some(picked));
+    }
+
+    #[test]
+    fn whole_branch_and_uncommitted_stay_picked() {
+        let history = Load::Ready(vec!["b2", "a1"]);
+        let whole = choose_item(
+            Some(&Item::Whole),
+            true,
+            &Load::Ready(3),
+            &Load::Ready(2),
+            &history,
+        );
+        assert_eq!(whole, Some(Item::Whole));
+        // No changes left: the row says so rather than moving away.
+        let none = choose_item(
+            Some(&Item::Uncommitted),
+            true,
+            &Load::Ready(0),
+            &Load::Ready(2),
+            &history,
+        );
+        assert_eq!(none, Some(Item::Uncommitted));
+    }
+
+    #[test]
+    fn with_nothing_picked_the_row_default_shows() {
+        let history = Load::Ready(vec!["b2", "a1"]);
+        let dirty = choose_item(None, true, &Load::Ready(1), &Load::Ready(2), &history);
+        assert_eq!(dirty, Some(Item::Uncommitted));
+        let ahead = choose_item(None, true, &Load::Ready(0), &Load::Ready(2), &history);
+        assert_eq!(ahead, Some(Item::Whole));
+        let clean = choose_item(None, true, &Load::Ready(0), &Load::Ready(0), &history);
+        assert_eq!(clean, Some(commit("b2")));
+        let loading = choose_item(None, true, &Load::Loading, &Load::Loading, &Load::Loading);
+        assert_eq!(loading, None);
+    }
+
+    #[test]
+    fn a_gone_item_falls_back_to_the_row_default() {
+        // After a rebase the picked commit is not in the history any more.
+        let history = Load::Ready(vec!["c3", "b2"]);
+        let gone = choose_item(
+            Some(&commit("a1")),
+            true,
+            &Load::Ready(0),
+            &Load::Ready(0),
+            &history,
+        );
+        assert_eq!(gone, Some(commit("c3")));
+        // The branch was merged: nothing left to compare.
+        let merged = choose_item(
+            Some(&Item::Whole),
+            true,
+            &Load::Ready(0),
+            &Load::Ready(0),
+            &history,
+        );
+        assert_eq!(merged, Some(commit("c3")));
+        // A branch with no worktree has no uncommitted changes.
+        let branch = choose_item(
+            Some(&Item::Uncommitted),
+            false,
+            &Load::Failed(String::new()),
+            &Load::Ready(1),
+            &history,
+        );
+        assert_eq!(branch, Some(Item::Whole));
+    }
+
+    #[test]
+    fn a_commit_past_the_loaded_history_stays() {
+        let shas: Vec<String> = (0..data::COMMIT_LIMIT)
+            .map(|i| format!("{i:040}"))
+            .collect();
+        let history = Load::Ready(shas.iter().map(String::as_str).collect());
+        let old = commit("an-older-commit");
+        let chosen = choose_item(Some(&old), false, &Load::Loading, &Load::Ready(0), &history);
+        assert_eq!(chosen, Some(old));
+        // While the history loads, the pick stays.
+        let picked = commit("a1");
+        let loading = choose_item(
+            Some(&picked),
+            true,
+            &Load::Loading,
+            &Load::Loading,
+            &Load::Loading,
+        );
+        assert_eq!(loading, Some(picked));
+    }
+
+    fn files(n: usize) -> Load<Rc<Files>> {
+        let list = (0..n)
+            .map(|i| ChangedFile {
+                path: format!("f{i}"),
+                status: FileStatus::Modified,
+                added: 1,
+                deleted: 0,
+                size_bytes: 1,
+            })
+            .collect();
+        Load::Ready(Rc::new(Files::new(list, Ok(String::new()), "Changes")))
+    }
+
+    fn history(shas: &[&str]) -> Load<Rc<Vec<Commit>>> {
+        let list = shas
+            .iter()
+            .map(|sha| Commit {
+                sha: (*sha).to_owned(),
+                short_sha: (*sha).to_owned(),
+                kind: None,
+                scope: None,
+                subject: String::new(),
+                authors: Vec::new(),
+                emails: Vec::new(),
+                time: 0,
+                body: String::new(),
+                is_merge: false,
+            })
+            .collect();
+        Load::Ready(Rc::new(list))
+    }
+
+    // The screen's signals as the watcher drives them: the row's data lands,
+    // then a reload brings uncommitted changes into the same worktree.
+    #[test]
+    fn a_reload_with_new_changes_keeps_the_item_shown() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let row = RowKey::Worktree(PathBuf::from("/w/feature"));
+        let key = {
+            let row = row.clone();
+            computed(move || {
+                Some(LoadKey {
+                    row: row.clone(),
+                    folder: PathBuf::from("/w/feature"),
+                    branch: Some("feature".to_owned()),
+                    is_worktree: true,
+                    changes: ChangeSummary::default(),
+                    head: None,
+                    reload: 0,
+                })
+            })
+        };
+        let loaded = signal(None::<RowKey>);
+        let changes = signal(Load::<Rc<Files>>::Loading);
+        let base = signal(Load::<Option<BranchBase>>::Loading);
+        let commits = signal(Load::<Rc<Vec<Commit>>>::Loading);
+        let item = signal(None::<Pick>);
+        let shown = shown_item(item, key, loaded, changes, base, commits);
+        keep_item(shown, loaded, key, item);
+        assert_eq!(shown.get_untracked(), None);
+
+        batch(|| {
+            changes.set(files(0));
+            base.set(Load::Ready(None));
+            commits.set(history(&["b2", "a1"]));
+            loaded.set(Some(row.clone()));
+        });
+        assert_eq!(shown.get_untracked(), Some(commit("b2")));
+
+        changes.set(files(2));
+        assert_eq!(shown.get_untracked(), Some(commit("b2")));
+
+        // A rebase that drops the commit falls back to the row's default,
+        // which then stays too.
+        commits.set(history(&["c3"]));
+        assert_eq!(shown.get_untracked(), Some(Item::Uncommitted));
+        changes.set(files(3));
+        assert_eq!(shown.get_untracked(), Some(Item::Uncommitted));
     }
 
     #[test]

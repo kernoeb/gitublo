@@ -724,7 +724,7 @@ impl PartialEq for Files {
 }
 
 impl Files {
-    fn new(files: Vec<ChangedFile>, patch: Result<String, String>, what: &str) -> Files {
+    pub(crate) fn new(files: Vec<ChangedFile>, patch: Result<String, String>, what: &str) -> Files {
         match patch {
             Ok(text) if text.len() <= SPLIT_MAX => {
                 let parts = gitublo_core::split_patch(&text).into_iter().collect();

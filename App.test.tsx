@@ -221,3 +221,28 @@ test("a project opened with the palette scrolls into the middle of the list", as
   }
   await app.press("id:tab-changed");
 });
+
+// The test home's fixture has an untracked file, so it opens on its changes.
+// A commit the user picks stays picked when the projects are read again.
+test("a picked commit stays picked after a refresh", async () => {
+  const app = await open(".", { width: 1440, height: 900, platform: "macos" });
+  if (firstRun(app.texts())) return;
+  await app.waitUntil(() => loaded(app.texts()), { timeout: 30000 });
+  if (!app.texts().includes("gitublo-config-fixture")) return;
+  await app.press("id:project-gitublo-config-fixture");
+  await app.waitFor("id:item-uncommitted");
+  await app.waitFor("text:first version");
+  const picked = background(app, "id:item-uncommitted");
+  expect(picked).toBeDefined();
+  await app.press("text:first version");
+  await app.waitFor("First version");
+  expect(background(app, "id:item-uncommitted")).not.toBe(picked);
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:palette-input");
+  await app.type("id:palette-input", ">refresh");
+  await app.waitFor("Refresh now");
+  await app.keyboard.press("enter");
+  await app.wait(1500);
+  expect(app.texts()).toContain("First version");
+  expect(background(app, "id:item-uncommitted")).not.toBe(picked);
+});
