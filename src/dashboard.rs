@@ -842,8 +842,14 @@ fn alert_card(a: Alert, ctx: &Ctx) -> View {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
+                .min_w(px(0.0))
                 .child(dot(7.0, c(a.color)))
-                .child(label(a.kind, 12.0, a.color).font_weight(FontWeight::SEMIBOLD)),
+                .child(
+                    label(a.kind, 12.0, a.color)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .min_w(px(0.0))
+                        .truncate(),
+                ),
         )
         .child(
             label(a.title, 13.0, FG)
@@ -970,7 +976,20 @@ fn columns<
     row: View,
     cells: (A, B, C, D, E, F, G),
 ) -> View {
-    let cell = |w: f32| view().w(px(w)).flex_none().flex_row().items_center();
+    // A narrow window drops the least useful columns first, so the name and
+    // the commit keep room. `hide_below` is a window width in points.
+    let cell = |w: f32, hide_below: f32| {
+        view()
+            .w(px(w))
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .overflow_hidden()
+            .style_when(
+                move || window().width.0 < hide_below,
+                nsh_core::element::StyleRefinement::hidden,
+            )
+    };
     row.flex_row()
         .items_center()
         .gap(px(12.0))
@@ -979,21 +998,23 @@ fn columns<
             view()
                 .flex_grow(1.7)
                 .basis(px(0.0))
-                .min_w(px(0.0))
+                .min_w(px(200.0))
+                .overflow_hidden()
                 .child(cells.0),
         )
-        .child(cell(120.0).child(cells.1))
-        .child(cell(92.0).child(cells.2))
-        .child(cell(92.0).child(cells.3))
-        .child(cell(MR_W).child(cells.4))
+        .child(cell(120.0, 0.0).child(cells.1))
+        .child(cell(92.0, 1320.0).child(cells.2))
+        .child(cell(92.0, 1220.0).child(cells.3))
+        .child(cell(MR_W, 1100.0).child(cells.4))
         .child(
             view()
                 .flex_grow(3.0)
                 .basis(px(0.0))
-                .min_w(px(0.0))
+                .min_w(px(160.0))
+                .overflow_hidden()
                 .child(cells.5),
         )
-        .child(cell(120.0).child(cells.6))
+        .child(cell(120.0, 1440.0).child(cells.6))
 }
 
 fn table(
@@ -1136,7 +1157,8 @@ fn skeleton_row(index: usize) -> View {
     )
 }
 
-fn project_row(p: &Project, favourite: bool, prefs: Signal<Prefs>, mr: View) -> View {
+/// The project's tile, name, favourite star and branch.
+fn name_cell(p: &Project, favourite: bool, prefs: Signal<Prefs>) -> View {
     let id = p.id.clone();
     let star = view()
         .size(px(18.0))
@@ -1153,7 +1175,7 @@ fn project_row(p: &Project, favourite: bool, prefs: Signal<Prefs>, mr: View) -> 
             11.0,
             if favourite { c(AMBER) } else { white_a(0.16) },
         ));
-    let name = view()
+    view()
         .flex_row()
         .items_center()
         .gap(px(12.0))
@@ -1169,15 +1191,22 @@ fn project_row(p: &Project, favourite: bool, prefs: Signal<Prefs>, mr: View) -> 
                         .flex_row()
                         .items_center()
                         .gap(px(4.0))
+                        .min_w(px(0.0))
                         .child(
                             label(p.name.clone(), 13.0, FG)
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
                                 .truncate(),
                         )
-                        .child(star),
+                        .child(view().flex_none().child(star)),
                 )
                 .child(mono(p.branch.clone(), 12.0, MUTED).truncate()),
-        );
+        )
+}
+
+fn project_row(p: &Project, favourite: bool, prefs: Signal<Prefs>, mr: View) -> View {
+    let name = name_cell(p, favourite, prefs);
     let ch = &p.changes;
     let changes = if changed(ch) > 0 {
         view()
