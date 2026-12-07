@@ -484,6 +484,9 @@ fn scan(
             .score(Utf32Str::new(&buf, &mut wide), matcher)
             .filter(|s| *s >= least)
         {
+            // Typed letters found side by side in a name beat the same letters
+            // spread over words ("ublo" is gitublo, not "use blob").
+            let score = score.saturating_add(whole_bonus(&e.title, query, letters));
             found.push(Found {
                 at: Source::Entry(i),
                 score: score / penalty,
@@ -516,6 +519,22 @@ fn scan(
         }
     }
     found
+}
+
+/// A bonus when the query appears whole in `title`, larger at its start.
+fn whole_bonus(title: &str, query: &str, letters: usize) -> u32 {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() || query.contains(char::is_whitespace) {
+        return 0;
+    }
+    let per_letter = match title.to_lowercase().find(&query) {
+        Some(0) => 24,
+        Some(_) => 16,
+        None => return 0,
+    };
+    u32::try_from(letters)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(per_letter)
 }
 
 /// Sorts the matches into groups, keeps the best of each, and reads their marks.
@@ -738,6 +757,26 @@ mod tests {
         assert_eq!(titles(&r, Group::Projects), vec!["gitublo"]);
         let hit = &r.groups[0].1[0];
         assert_eq!(hit.title_marks, vec![0, 2, 4, 5, 6]);
+    }
+
+    #[test]
+    fn a_name_holding_the_query_beats_letters_spread_over_words() {
+        let mut c = corpus();
+        // A commit of the gitublo project: its text holds the project's name too.
+        c.names.insert("id-blob".into(), "gitublo".into());
+        lock(&c.commits).insert(
+            "id-blob".into(),
+            vec![IndexedCommit {
+                line: "fix: use blob URL for downloads".into(),
+                sha: format!("{:040x}", 99).into(),
+                author: Arc::from("Ada"),
+                time: 99,
+            }]
+            .into(),
+        );
+        let r = search(&c, "ublo", None);
+        assert_eq!(r.groups[0].0, Group::Projects);
+        assert_eq!(r.groups[0].1[0].title, "gitublo");
     }
 
     #[test]
