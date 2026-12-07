@@ -1,0 +1,364 @@
+//! Tests on fixture repositories built in a temp folder.
+
+#![allow(
+    clippy::unwrap_used,
+    reason = "a fixture that cannot be built must stop the test"
+)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+use gitublo_core::*;
+
+/// Runs git for fixture setup, away from the user's own config (hooks, signing).
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Ann Author")
+        .env("GIT_AUTHOR_EMAIL", "ann@example.org")
+        .env("GIT_COMMITTER_NAME", "Ann Author")
+        .env("GIT_COMMITTER_EMAIL", "ann@example.org")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn init(dir: &Path) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    fs::canonicalize(dir).unwrap()
+}
+
+fn commit(dir: &Path, file: &str, content: &str, msg: &str) {
+    let p = dir.join(file);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, content).unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", msg]);
+}
+
+#[test]
+fn commits_parse_conventional_and_co_authors() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(&t.path().join("r"));
+    commit(&repo, "a.txt", "a\n", "chore: init");
+    commit(
+        &repo,
+        "b.txt",
+        "b\n",
+        "feat(ui)!: add the panel\n\nLonger body.\n\nCo-Authored-By: Claude Opus <noreply@anthropic.com>\nCo-authored-by: Bea Two <bea@x.org>",
+    );
+    let list = commits(&repo, None, 10).unwrap();
+    assert_eq!(list.len(), 2);
+    let c = &list[0];
+    assert_eq!(c.kind.as_deref(), Some("feat"));
+    assert_eq!(c.scope.as_deref(), Some("ui"));
+    assert_eq!(c.subject, "add the panel");
+    assert_eq!(c.authors, vec!["Ann Author", "Claude Opus", "Bea Two"]);
+    assert_eq!(c.short_sha.len(), 7);
+    assert!(c.time > 0);
+    assert_eq!(commits(&repo, Some("main"), 1).unwrap().len(), 1);
+}
+
+#[test]
+fn ahead_and_behind_upstream() {
+    let t = tempfile::tempdir().unwrap();
+    let origin = t.path().join("origin.git");
+    git(
+        t.path(),
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            origin.to_str().unwrap(),
+        ],
+    );
+    let a = init(&t.path().join("a"));
+    commit(&a, "f.txt", "1\n", "chore: one");
+    git(&a, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&a, &["push", "-q", "-u", "origin", "main"]);
+
+    git(t.path(), &["clone", "-q", origin.to_str().unwrap(), "b"]);
+    let b = t.path().join("b");
+    commit(&b, "g.txt", "2\n", "fix: from b");
+    git(&b, &["push", "-q"]);
+
+    commit(&a, "h.txt", "3\n", "feat: local 1");
+    commit(&a, "i.txt", "4\n", "feat: local 2");
+    git(&a, &["fetch", "-q"]);
+
+    let p = load_project(&a).unwrap();
+    assert_eq!(
+        p.sync,
+        Some(Sync {
+            ahead: 2,
+            behind: 1
+        })
+    );
+    assert_eq!(p.branch, "main");
+    // A local path remote has no web page.
+    assert_eq!(p.remote, None);
+}
+
+#[test]
+fn worktrees_and_merged_branches() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(&t.path().join("r"));
+    commit(&repo, "base.txt", "base\n", "chore: base");
+
+    // Merged with a merge commit.
+    git(&repo, &["checkout", "-q", "-b", "feat/merged"]);
+    commit(&repo, "m.txt", "m\n", "feat: merged work");
+    git(&repo, &["checkout", "-q", "main"]);
+    git(
+        &repo,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "Merge feat/merged",
+            "feat/merged",
+        ],
+    );
+
+    // Squash merged, as GitLab does.
+    git(&repo, &["checkout", "-q", "-b", "feat/squashed"]);
+    commit(&repo, "s1.txt", "s1\n", "feat: part 1");
+    commit(&repo, "s2.txt", "s2\n", "feat: part 2");
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["merge", "-q", "--squash", "feat/squashed"]);
+    git(&repo, &["commit", "-q", "-m", "feat: squashed"]);
+
+    // Not merged.
+    git(&repo, &["checkout", "-q", "-b", "feat/open"]);
+    commit(&repo, "o.txt", "o\n", "feat: open work");
+    git(&repo, &["checkout", "-q", "main"]);
+
+    // A new branch with no commit of its own.
+    git(&repo, &["branch", "feat/fresh"]);
+
+    let wt = t.path().join("wt");
+    for b in ["feat/merged", "feat/squashed", "feat/open", "feat/fresh"] {
+        let dir = wt.join(b.replace('/', "-"));
+        git(&repo, &["worktree", "add", "-q", dir.to_str().unwrap(), b]);
+    }
+    fs::write(wt.join("feat-open/o.txt"), "o\nmore\n").unwrap();
+
+    let p = load_project(&repo).unwrap();
+    assert_eq!(p.worktrees.len(), 5);
+    let by = |b: &str| {
+        p.worktrees
+            .iter()
+            .find(|w| w.branch.as_deref() == Some(b))
+            .unwrap()
+    };
+    assert!(by("main").is_main);
+    assert!(!by("main").merged);
+    assert!(by("feat/merged").merged);
+    assert!(by("feat/squashed").merged);
+    assert!(!by("feat/open").merged);
+    assert!(!by("feat/fresh").merged);
+    assert_eq!(by("feat/open").changes.files, 1);
+    assert_eq!(by("feat/open").changes.added, 1);
+    assert_eq!(p.changes, ChangeSummary::default());
+
+    // Linked worktrees are not projects of their own.
+    let found = discover(&[t.path().to_path_buf()], 3);
+    assert_eq!(found, vec![repo.clone()]);
+}
+
+#[test]
+fn working_diff_holds_untracked_files() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(&t.path().join("r"));
+    commit(&repo, "a.txt", "one\ntwo\n", "chore: init");
+    fs::write(repo.join("a.txt"), "one\nTWO\n").unwrap();
+    fs::write(repo.join("new file.txt"), "hello\nworld").unwrap();
+    fs::write(repo.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+    fs::write(repo.join(".gitignore"), "ignored.log\n").unwrap();
+    fs::write(repo.join("ignored.log"), "noise\n").unwrap();
+
+    let patch = working_diff(&repo).unwrap();
+    assert!(patch.contains("diff --git a/a.txt b/a.txt"), "{patch}");
+    assert!(patch.contains("-two\n+TWO\n"));
+    assert!(patch.contains(
+        "diff --git a/new file.txt b/new file.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new file.txt\n@@ -0,0 +1,2 @@\n+hello\n+world\n\\ No newline at end of file\n"
+    ));
+    assert!(patch.contains("Binary files /dev/null and b/blob.bin differ"));
+    assert!(!patch.contains("b/ignored.log"));
+
+    let files = changed_files(&repo).unwrap();
+    let get = |p: &str| files.iter().find(|f| f.path == p).unwrap();
+    assert_eq!(get("a.txt").status, FileStatus::Modified);
+    assert_eq!((get("a.txt").added, get("a.txt").deleted), (1, 1));
+    assert_eq!(get("new file.txt").status, FileStatus::Untracked);
+    assert_eq!(get("new file.txt").added, 2);
+    assert_eq!(get("new file.txt").size_bytes, 11);
+
+    let p = load_project(&repo).unwrap();
+    assert_eq!(p.changes.files, 1);
+    assert_eq!(p.changes.untracked, 3);
+    assert!(p.changes.oldest_change.is_some());
+
+    let sha = commits(&repo, None, 1).unwrap()[0].sha.clone();
+    assert!(commit_diff(&repo, &sha).unwrap().contains("+two"));
+}
+
+#[test]
+fn project_fields_and_no_writes() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(&t.path().join("Proj"));
+    commit(&repo, "a.txt", "1\n", "chore: one");
+    git(&repo, &["tag", "v1.0.0-rc-1"]);
+    commit(&repo, "a.txt", "2\n", "fix: two");
+    commit(&repo, "a.txt", "3\n", "feat(x): three");
+    fs::write(repo.join("a.txt"), "stash me\n").unwrap();
+    git(&repo, &["stash", "-q"]);
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "git@gitlab.example.com:acme/backend/shop.git",
+        ],
+    );
+    // Touch a tracked file without changing it: a status that refreshes the index would rewrite it.
+    fs::write(repo.join("a.txt"), "3\n").unwrap();
+
+    let before = snapshot(&repo.join(".git"));
+    let p = load_project(&repo).unwrap();
+    let _ = working_diff(&repo).unwrap();
+    let _ = changed_files(&repo).unwrap();
+    assert_eq!(
+        before,
+        snapshot(&repo.join(".git")),
+        "the repository was written to"
+    );
+
+    assert_eq!(p.name, "Proj");
+    assert_eq!(p.latest_tag.as_deref(), Some("v1.0.0-rc-1"));
+    assert_eq!(p.commits_since_tag, 2);
+    assert_eq!(p.stashes, 1);
+    assert_eq!(p.activity.len(), ACTIVITY_DAYS);
+    assert_eq!(p.activity[ACTIVITY_DAYS - 1], 3, "{:?}", p.activity);
+    let r = p.remote.unwrap();
+    assert_eq!(
+        (r.host.as_str(), r.kind),
+        ("gitlab.example.com", RemoteKind::GitLab)
+    );
+    assert_eq!(r.web_url, "https://gitlab.example.com/acme/backend/shop");
+    assert_eq!(p.last_commit.unwrap().kind.as_deref(), Some("feat"));
+    assert_eq!(p.sync, None);
+}
+
+/// Every file under `.git` with its size and modification time.
+fn snapshot(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap().flatten() {
+            let m = e.metadata().unwrap();
+            if m.is_dir() {
+                stack.push(e.path());
+            } else {
+                out.push((e.path(), m.len(), m.modified().unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn empty_repo_loads() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(&t.path().join("empty"));
+    fs::write(repo.join("x.txt"), "x\n").unwrap();
+    let p = load_project(&repo).unwrap();
+    assert_eq!(p.branch, "main");
+    assert_eq!(p.last_commit, None);
+    assert_eq!(p.changes.untracked, 1);
+    assert!(working_diff(&repo).unwrap().contains("+x"));
+    assert_eq!(commits(&repo, None, 10).unwrap(), vec![]);
+    assert_eq!(commits(&repo, Some("main"), 10).unwrap(), vec![]);
+    assert!(commits(&repo, Some("no-such-branch"), 10).is_err());
+}
+
+#[test]
+fn discover_skips_hidden_and_dependencies() {
+    let t = tempfile::tempdir().unwrap();
+    let a = init(&t.path().join("group/a"));
+    init(&t.path().join("node_modules/dep"));
+    init(&t.path().join(".hidden/h"));
+    init(&t.path().join("x/y/z/too-deep"));
+    init(&a.join("nested"));
+    let found = discover(&[t.path().to_path_buf()], 3);
+    assert_eq!(found, vec![a]);
+}
+
+#[test]
+fn watcher_fires_on_file_change() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(&t.path().join("w"));
+    commit(&repo, "a.txt", "a\n", "chore: init");
+    let p = load_project(&repo).unwrap();
+
+    let (mut w, rx) = Watcher::channel(Duration::from_millis(200)).unwrap();
+    w.set_projects(std::slice::from_ref(&p)).unwrap();
+    // FSEvents needs a moment before the stream delivers events.
+    std::thread::sleep(Duration::from_millis(300));
+    while rx.try_recv().is_ok() {}
+
+    fs::write(repo.join("a.txt"), "changed\n").unwrap();
+    let id = rx.recv_timeout(Duration::from_secs(5)).expect("no event");
+    assert_eq!(id, p.id);
+    // One burst gives one event.
+    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+
+    // Ignored folders stay quiet.
+    fs::create_dir_all(repo.join("node_modules/x")).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    while rx.try_recv().is_ok() {}
+    fs::write(repo.join("node_modules/x/i.js"), "1").unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(800)).is_err());
+}
+
+#[test]
+fn watcher_with_many_repos_reports_the_right_one() {
+    // More repositories than FSEvents roots: macOS falls back to watching parent folders.
+    let t = tempfile::tempdir().unwrap();
+    let mut projects = Vec::new();
+    for i in 0..20 {
+        let repo = init(&t.path().join(format!("group{}/r{i}", i % 3)));
+        commit(&repo, "a.txt", "a\n", "chore: init");
+        projects.push(load_project(&repo).unwrap());
+    }
+    let (mut w, rx) = Watcher::channel(Duration::from_millis(150)).unwrap();
+    w.set_projects(&projects).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    while rx.try_recv().is_ok() {}
+
+    fs::write(projects[13].path.join("b.txt"), "new\n").unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).expect("no event"),
+        projects[13].id
+    );
+    // A file next to the repositories belongs to none of them.
+    fs::write(t.path().join("group0/loose.txt"), "x").unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(600)).is_err());
+}

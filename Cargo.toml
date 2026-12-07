@@ -1,0 +1,56 @@
+[package]
+name = "nsh-app-gitublo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace]
+members = [".", "core"]
+
+[dependencies]
+nsh-core = "0.8.1"
+# DiffView needs the editor, and highlighting colours its code.
+nsh-base = { version = "0.8.1", default-features = false, features = ["editor", "highlight"] }
+env_logger = "0.11"
+gitublo-core = { path = "core", features = ["serde"] }
+log = "0.4.35"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.1", features = ["sync"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux = { version = "0.8.1", default-features = false, features = ["editor", "highlight", "svg"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "0.8.1", default-features = false, features = ["editor", "highlight", "svg"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "0.8.1", default-features = false, features = ["editor", "highlight", "svg"] }
+
+# Measured: "s" is 17% smaller than 3 with no slower diff; "z" is 38%
+# smaller but uses about 15% more CPU. No `panic = "abort"`: NSH catches
+# panics in components and reactive code and keeps the app running.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+strip = true
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+undocumented_unsafe_blocks = "warn"
+
+[lints]
+workspace = true

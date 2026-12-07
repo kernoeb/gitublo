@@ -1,0 +1,7 @@
+# `nsh package` builds its runner in a workspace of its own (.nsh/rust) with
+# the `runner` profile, so the root Cargo.toml's [profile.release] never
+# reaches it. Cargo reads this file there too, as nsh runs cargo from here.
+[profile.runner]
+inherits = "release"
+opt-level = "s"
+strip = true

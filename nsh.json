@@ -1,0 +1,10 @@
+{
+  "name": "Gitublo",
+  "id": "io.github.kernoeb.gitublo",
+  "version": "1.0.0",
+  "build": 1,
+  "rust": ".",
+  "root": "App",
+  "theme": "src/theme.json",
+  "appearance": "dark"
+}

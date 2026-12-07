@@ -1,0 +1,23 @@
+[package]
+name = "gitublo-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+memchr = "2.8.4"
+gix = { version = "0.91.0", default-features = false, features = ["revision", "sha1"] }
+notify = "9.0.0"
+serde = { version = "1.0.229", features = ["derive"], optional = true }
+
+[features]
+# Lets the app keep projects in its launch cache.
+serde = ["dep:serde"]
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true
