@@ -3,7 +3,10 @@
 mod dashboard;
 pub mod data;
 mod first_run;
+mod forge;
 mod icons;
+mod keys;
+mod merge_requests;
 mod project;
 mod style;
 mod widgets;
@@ -12,6 +15,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use gitublo_core::Project;
@@ -19,7 +24,7 @@ use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 
-use crate::data::{Event, Prefs};
+use crate::data::{CacheStore, Event, MergeRequests, Prefs};
 use crate::style::{BG, FG, c, now};
 
 /// The app's UI set (`nsh.json` `"rust"`): what a TSX entry may import from
@@ -65,6 +70,26 @@ pub(crate) struct Ctx {
     pub filter: Signal<dashboard::Filter>,
     pub query: Signal<String>,
     pub sort: Signal<usize>,
+    /// Open merge requests by project id. Empty for hosts whose CLI is not set up.
+    pub mrs: Signal<MergeRequests>,
+    forge: Sender<forge::Request>,
+    /// The current scan's cache, which keeps the merge requests too.
+    store: Rc<RefCell<Option<Arc<CacheStore>>>>,
+    /// What the project about to open shows first: a card of "Needs attention"
+    /// opens the merge request it is about.
+    pub focus: Rc<RefCell<Option<Focus>>>,
+    /// The project selected with the arrow keys in the dashboard, by id.
+    pub selected: Signal<Option<String>>,
+    pub search_field: ElementRef,
+    /// The list of shortcuts shows.
+    pub help: Signal<bool>,
+}
+
+/// A merge request to show when its project opens.
+#[derive(Clone)]
+pub(crate) struct Focus {
+    pub branch: String,
+    pub number: u64,
 }
 
 impl Ctx {
@@ -78,6 +103,34 @@ impl Ctx {
     pub fn project(&self, id: &str) -> Option<Project> {
         self.projects
             .with(|ps| ps.iter().find(|p| p.id == id).cloned())
+    }
+
+    /// Reads the merge requests of every shown project again, off the UI thread.
+    pub fn refresh_merge_requests(&self) {
+        let Some(store) = self.store.borrow().clone() else {
+            return;
+        };
+        if !self.progress.get_untracked().done {
+            return;
+        }
+        let targets = self.prefs.with_untracked(|pr| {
+            self.projects.with_untracked(|ps| {
+                ps.iter()
+                    .filter(|p| !pr.is_hidden(&p.id))
+                    .filter_map(forge::Target::of)
+                    .collect()
+            })
+        });
+        let _ = self.forge.send(forge::Request::All(targets, store));
+    }
+
+    /// Scans the folders again, then reads the merge requests.
+    pub fn refresh_all(&self) {
+        self.start_scan();
+    }
+
+    pub fn selected_id(&self) -> Option<String> {
+        self.selected.get_untracked()
     }
 
     /// Searches `roots` from now on, and keeps them in the config file.
@@ -103,22 +156,27 @@ impl Ctx {
         }
         // Small and read before the first frame, so the list and the cards show at once.
         let cached = data::load_cache(&roots);
-        if let Some(list) = &cached {
+        if let Some((list, _)) = &cached {
             log::info!(
                 "{} cached projects read {} ms after start",
                 list.len(),
                 started.elapsed().as_millis()
             );
         }
+        let loaded = cached.is_some();
+        let (list, mrs) = cached.unwrap_or_default();
+        let store = Arc::new(CacheStore::new(roots.clone(), mrs.clone()));
+        *self.store.borrow_mut() = Some(store.clone());
         batch(|| {
             self.progress.set(Progress {
-                loaded: cached.is_some(),
+                loaded,
                 done: false,
             });
-            self.projects.set(cached.unwrap_or_default());
+            self.projects.set(list);
+            self.mrs.set(mrs);
         });
         let options = self.prefs.with_untracked(data::ScanOptions::of);
-        let mut rx = data::start(roots, options);
+        let mut rx = data::start(roots, options, store);
         let ctx = self.clone();
         spawn(async move {
             while let Some(first) = rx.recv().await {
@@ -162,6 +220,7 @@ pub fn App() -> impl IntoElement {
         Ok("project") => Some(std::env::var("GITUBLO_PROJECT").unwrap_or_default()),
         _ => None,
     };
+    let (forge_tx, mut forge_rx) = forge::start();
     let ctx = Ctx {
         progress: signal(Progress::default()),
         projects: signal(Vec::new()),
@@ -176,7 +235,28 @@ pub fn App() -> impl IntoElement {
         filter: signal(dashboard::Filter::All),
         query: signal(String::new()),
         sort: signal(0),
+        mrs: signal(MergeRequests::new()),
+        forge: forge_tx,
+        store: Rc::new(RefCell::new(None)),
+        focus: Rc::new(RefCell::new(None)),
+        selected: signal(None),
+        search_field: element_ref(),
+        help: signal(false),
     };
+    keys::menu(&ctx);
+    keys::bind(&ctx);
+    {
+        let mrs = ctx.mrs;
+        spawn(async move {
+            while let Some(fetched) = forge_rx.recv().await {
+                mrs.update(|m| m.extend(fetched));
+            }
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        set_interval(forge::REFRESH_EVERY, move || ctx.refresh_merge_requests());
+    }
     {
         let ctx = ctx.clone();
         set_interval(Duration::from_secs(30), move || {
@@ -194,6 +274,7 @@ pub fn App() -> impl IntoElement {
     }
     let content = move || {
         let ctx = ctx.clone();
+        let help = keys::help_overlay(&ctx);
         view()
             .flex_1()
             .bg(c(BG))
@@ -207,6 +288,7 @@ pub fn App() -> impl IntoElement {
                     None => dashboard::dashboard(&ctx),
                 }
             }))
+            .child(help)
     };
     let mut bar = TitleBarOptions::default();
     bar.style = TitleBarStyle::Hidden;
@@ -215,11 +297,13 @@ pub fn App() -> impl IntoElement {
     attributes.title_bar = Some(bar);
     app_window()
         .id("main")
+        .restore_bounds(true)
         .attributes(attributes)
         .content(content)
 }
 
 fn apply(ctx: &Ctx, events: Vec<Event>, started: Instant) {
+    let mut refresh = false;
     batch(|| {
         for e in events {
             match e {
@@ -232,6 +316,7 @@ fn apply(ctx: &Ctx, events: Vec<Event>, started: Instant) {
                         loaded: true,
                         done: true,
                     });
+                    refresh = true;
                     log::info!(
                         "{} projects on screen {} ms after start",
                         ctx.projects.with_untracked(Vec::len),
@@ -240,6 +325,17 @@ fn apply(ctx: &Ctx, events: Vec<Event>, started: Instant) {
                 }
                 Event::Changed(p) => {
                     let p = *p;
+                    let moved = ctx.projects.with_untracked(|ps| {
+                        ps.iter()
+                            .find(|old| old.id == p.id)
+                            .is_none_or(|old| forge::refs_moved(old, &p))
+                    });
+                    if moved
+                        && let Some(target) = forge::Target::of(&p)
+                        && let Some(store) = ctx.store.borrow().clone()
+                    {
+                        let _ = ctx.forge.send(forge::Request::One(target, store));
+                    }
                     ctx.last_change.set(Some(now()));
                     ctx.reloads
                         .update(|r| *r.entry(p.id.clone()).or_default() += 1);
@@ -257,4 +353,7 @@ fn apply(ctx: &Ctx, events: Vec<Event>, started: Instant) {
         }
         dashboard::leave_empty_hidden(ctx);
     });
+    if refresh {
+        ctx.refresh_merge_requests();
+    }
 }

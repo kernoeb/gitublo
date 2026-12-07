@@ -7,6 +7,7 @@ Gitublo is a read-only dashboard for every Git repository on your Mac or Linux m
 ## What it shows
 
 - **Dashboard**: every repository found in your folders, with its branch, changed files, worktrees, commits ahead and behind, last commit and the last 14 days of activity. Cards at the top point to what needs a look: uncommitted work, merged worktrees, branches behind or not pushed.
+- **Merge requests and pull requests**: the open merge request of each branch, with its pipeline, its merge status and its description. Cards point to a failed pipeline or to conflicts.
 - **Worktrees**: each linked worktree with its own branch, changes and sync state. A worktree whose branch is already merged, by a merge commit or a squash, is marked so you can clean it up.
 - **Diffs down to the character**: the working tree diff and the diff of any commit, split or unified, with changes highlighted by line, word or character.
 - **Automatic refresh**: Gitublo watches your repositories and updates as soon as a file changes, even when its window is in the background.
@@ -14,6 +15,39 @@ Gitublo is a read-only dashboard for every Git repository on your Mac or Linux m
 - **Favourites and categories**: right-click a project to star it, hide it or move it to a category of your own.
 
 ![A project: its worktrees, changed files, history and a character-level diff](docs/screenshots/project.png)
+
+## Merge requests and pull requests
+
+Gitublo reads the open merge requests of GitLab projects and the open pull requests of GitHub projects. It uses the official command line tools, [glab](https://gitlab.com/gitlab-org/cli) and [gh](https://cli.github.com), so it never reads or stores a token. Log in once with `glab auth login` or `gh auth login`.
+
+For each project, the dashboard shows the merge request of the current branch, with a dot for its pipeline: green passed, red failed, blue running, grey none. The project screen has a **Merge request** tab next to **Changes**. It shows the description, the pipeline, what blocks the merge, and every other open merge request of the project.
+
+![The merge request of a branch: its status and its description](docs/screenshots/merge-request.png)
+
+Gitublo makes these requests:
+
+- one per project, for the list of open merge requests
+- one more per merge request of a local branch, for its pipeline (2 on GitHub: the pull request, then its checks)
+
+It reads them after each scan, every 3 minutes, and when the branches of a project move. A tool that is missing, or not logged in for a host, turns the feature off for that host. Every request is a GET: Gitublo never changes anything on the server.
+
+## Keyboard shortcuts
+
+On Linux, use Ctrl where macOS uses ⌘. Press ⌘/ in the app to see this list.
+
+| Keys | What they do |
+|---|---|
+| ⌘K | Search projects. Esc clears the search, then leaves it. |
+| ⌘R | Scan again and read the merge requests |
+| ⌘1 to ⌘6 | Pick a view in the sidebar |
+| ↑ and ↓, then Enter or ⌘↓ | Select a project in the list and open it |
+| ⌘O | Open the merge request of the branch, or the project online |
+| Esc or ⌘[ | Back to all projects |
+| ↑ and ↓ in a project | Previous or next commit |
+| ⇧⌘M | Changes or merge request |
+| ⇧⌘W | Next worktree |
+| ⇧⌘D | Split or unified diff |
+| ⌘L and ⇧⌘L | Lines, words or characters |
 
 ## Read-only, always
 
@@ -72,11 +106,11 @@ Gitublo keeps its settings in `~/.config/gitublo/config.json` (or `$XDG_CONFIG_H
 | `assignments` | Project path to category, when it is not the project's search folder. |
 | `hidden` | Projects left out of the lists, by path. |
 
-The host lists only change the **Open in GitLab** or **Open in GitHub** button of a project.
+The host lists say which tool reads the merge requests of a server, `glab` or `gh`, and which button a project shows: **Open in GitLab** or **Open in GitHub**.
 
 The environment variable `GITUBLO_ROOTS` replaces `roots` for one run. It takes a list of folders separated by `:`.
 
-Gitublo also keeps the last list of projects in a cache, so the dashboard shows at once on the next launch: `~/Library/Caches/gitublo/projects.json` on macOS, `~/.cache/gitublo/projects.json` on Linux.
+Gitublo also keeps the last list of projects and their merge requests in a cache, so the dashboard shows at once on the next launch: `~/Library/Caches/gitublo/projects.json` on macOS, `~/.cache/gitublo/projects.json` on Linux.
 
 ## Tests
 
@@ -86,6 +120,8 @@ nsh test
 ```
 
 `nsh test` runs `App.test.tsx` against the app, headless. Set `GITUBLO_ROOTS` to a folder of test repositories to run the full test.
+
+To try the merge request views without a server, set `GITUBLO_FORGE_FIXTURE` to a folder of JSON answers. Gitublo then reads `<folder>/<host>/<endpoint>.json` in place of calling `glab` or `gh`, for example `gitlab.example.com/projects/acme/shop/merge_requests.json`.
 
 ## Licence
 

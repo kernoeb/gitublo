@@ -1,12 +1,15 @@
 //! One project: its worktrees, changed files, history and the diff.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gitublo_core::{ChangeSummary, ChangedFile, Commit, FileStatus, Project, RemoteKind, Worktree};
+use gitublo_core::{
+    ChangeSummary, ChangedFile, Commit, FileStatus, MergeRequest, Project, RemoteKind, Worktree,
+};
 use nsh_base::{DiffInline, DiffLayout, DiffView, DiffViewApi, DiffViewClasses, diff_view};
 use nsh_core::element::desktop::title_bar as window_title_bar;
 use nsh_core::prelude::*;
@@ -14,8 +17,9 @@ use nsh_core::prelude::*;
 use crate::Ctx;
 use crate::data::{self, BIG, Big, Changes, Diff};
 use crate::icons;
+use crate::merge_requests::{mr_line, of_branch, open_in_browser, panel, site};
 use crate::style::{
-    ACCENT, AMBER, CHROME, DIM, FG, FG2, GREEN, MONO, MUTED, RED, ago_long, c, ca, changed,
+    ACCENT, AMBER, BG, CHROME, DIM, FG, FG2, GREEN, MONO, MUTED, RED, ago_long, c, ca, changed,
     day_label, format_size, hairline, plural, tilde, white_a,
 };
 use crate::widgets::{
@@ -72,6 +76,10 @@ pub fn project_screen(ctx: &Ctx, id: &str) -> View {
     };
     // By path: a reload can add, drop or reorder linked worktrees.
     let worktree = signal(None::<PathBuf>);
+    let state = mr_state(ctx, id, worktree);
+    let MrState {
+        mrs, tab, chosen, ..
+    } = state;
     let key = computed(move || {
         let p = project.get()?;
         let w = worktree
@@ -98,10 +106,96 @@ pub fn project_screen(ctx: &Ctx, id: &str) -> View {
     let shown = signal(Shown::Working(None));
     let path_changed = computed(move || key.with(|k| k.as_ref().map(|k| k.path.clone())));
     // A new worktree resets the selection; a reload of the same one keeps it.
+    let first = Cell::new(true);
     effect(move || {
         path_changed.get();
         untracked(|| shown.set(Shown::Working(None)));
+        // The first run keeps the merge request a card asked for.
+        if !first.replace(false) {
+            untracked(|| chosen.set(None));
+        }
     });
+    load_worktree(key, changes, commits);
+    let rows = Rc::new(RefCell::new(HashMap::new()));
+    let history_list = element_ref();
+    bind_keys(
+        ctx,
+        Keys {
+            project,
+            worktree,
+            key,
+            commits,
+            shown,
+            state,
+            rows: rows.clone(),
+            history_list,
+        },
+    );
+    let exists = computed(move || project.with(Option::is_some));
+    let body = dynamic(move || {
+        exists.get().then(|| {
+            view()
+                .flex_1()
+                .flex_row()
+                .min_h(px(0.0))
+                .child(aside(project, worktree, key, changes, shown, (mrs, tab)))
+                .child(history(key, commits, shown, (rows.clone(), history_list)))
+                .child(diff_panel(key, changes, commits, shown, state))
+        })
+    });
+    view()
+        .flex_1()
+        .child(dynamic({
+            let ctx = ctx.clone();
+            move || match project.get() {
+                Some(p) => title_bar(&ctx, &p),
+                None => title_bar_gone(&ctx),
+            }
+        }))
+        .child(body)
+}
+
+/// The project's merge requests, and what the diff column shows of them. A
+/// card of "Needs attention" asks for one merge request and its worktree.
+fn mr_state(ctx: &Ctx, id: &str, worktree: Signal<Option<PathBuf>>) -> MrState {
+    let mrs = {
+        let (id, mrs) = (id.to_owned(), ctx.mrs);
+        computed(move || Rc::new(mrs.with(|m| m.get(&id).cloned().unwrap_or_default())))
+    };
+    // 0: the changes, 1: the merge requests.
+    let tab = signal(0usize);
+    let chosen = signal(None::<u64>);
+    if let Some(focus) = ctx.focus.take() {
+        let path = ctx.project(id).and_then(|p| {
+            p.worktrees
+                .iter()
+                .find(|w| w.branch.as_deref() == Some(focus.branch.as_str()))
+                .map(|w| w.path.clone())
+        });
+        worktree.set(path);
+        tab.set(1);
+        chosen.set(Some(focus.number));
+    }
+    let kind = ctx
+        .project(id)
+        .and_then(|p| p.remote.map(|r| r.kind))
+        .unwrap_or(RemoteKind::GitLab);
+    MrState {
+        mrs,
+        tab,
+        chosen,
+        kind,
+        inline: signal(2usize),
+        layout: signal(1usize),
+    }
+}
+
+/// Loads the changes and the history of the worktree on show, again when it changes.
+fn load_worktree(
+    key: Memo<Option<WorktreeKey>>,
+    changes: Signal<Load<Rc<Changes>>>,
+    commits: Signal<Load<Rc<Vec<Commit>>>>,
+) {
     // Loads can end in any order: only the one started last may land.
     let generation = Rc::new(Cell::new(0u64));
     effect(move || {
@@ -136,28 +230,6 @@ pub fn project_screen(ctx: &Ctx, id: &str) -> View {
             });
         });
     });
-    let exists = computed(move || project.with(Option::is_some));
-    let body = dynamic(move || {
-        exists.get().then(|| {
-            view()
-                .flex_1()
-                .flex_row()
-                .min_h(px(0.0))
-                .child(aside(project, worktree, key, changes, shown))
-                .child(history(key, commits, shown))
-                .child(diff_panel(key, changes, commits, shown))
-        })
-    });
-    view()
-        .flex_1()
-        .child(dynamic({
-            let ctx = ctx.clone();
-            move || match project.get() {
-                Some(p) => title_bar(&ctx, &p),
-                None => title_bar_gone(&ctx),
-            }
-        }))
-        .child(body)
 }
 
 fn back_button(ctx: &Ctx) -> View {
@@ -211,19 +283,9 @@ fn title_bar(ctx: &Ctx, p: &Project) -> View {
         facts.push(plural(p.stashes as usize, "stash", "stashes"));
     }
     let remote = p.remote.clone().map(|r| {
-        let site = match r.kind {
-            RemoteKind::GitLab => "GitLab",
-            RemoteKind::GitHub => "GitHub",
-            RemoteKind::Other => "browser",
-        };
         let url = r.web_url.clone();
-        outline_button(format!("Open in {site}"), move || {
-            let url = url.clone();
-            spawn(async move {
-                if !open_url(url.clone()).await {
-                    log::warn!("could not open {url}");
-                }
-            });
+        outline_button(format!("Open in {}", site(r.kind)), move || {
+            open_in_browser(url.clone());
         })
     });
     let star = {
@@ -283,14 +345,19 @@ fn aside(
     key: Memo<Option<WorktreeKey>>,
     changes: Signal<Load<Rc<Changes>>>,
     shown: Signal<Shown>,
+    (mrs, tab): (Memo<Rc<Vec<MergeRequest>>>, Signal<usize>),
 ) -> View {
     let worktrees = dynamic(move || {
         let p = project.get()?;
+        let list = mrs.get();
         let count = p.worktrees.len();
         let rows: Vec<View> = p
             .worktrees
             .iter()
-            .map(|w| worktree_card(w, worktree, key))
+            .map(|w| {
+                let mr = w.branch.as_deref().and_then(|b| of_branch(&list, b));
+                worktree_card(w, worktree, key, mr, tab)
+            })
             .collect();
         Some(
             view()
@@ -361,7 +428,16 @@ fn worktree_card(
     w: &Worktree,
     worktree: Signal<Option<PathBuf>>,
     key: Memo<Option<WorktreeKey>>,
+    mr: Option<&MergeRequest>,
+    tab: Signal<usize>,
 ) -> View {
+    let mr = mr.map(|m| {
+        let path = w.path.clone();
+        mr_line(m, 12.0, true).pt(px(2.0)).on_press(move || {
+            worktree.set(Some(path.clone()));
+            tab.set(1);
+        })
+    });
     let path = w.path.clone();
     let shown_path = w.path.clone();
     let (state, color) = if w.merged {
@@ -407,6 +483,7 @@ fn worktree_card(
                 .child(label(state, 12.0, color))
                 .child(label(sync, 12.0, FG2)),
         )
+        .child(mr)
 }
 
 fn file_list(changes: Rc<Changes>, shown: Signal<Shown>) -> VirtualList {
@@ -487,6 +564,7 @@ fn history(
     key: Memo<Option<WorktreeKey>>,
     commits: Signal<Load<Rc<Vec<Commit>>>>,
     shown: Signal<Shown>,
+    (refs, list_ref): (CommitRows, ElementRef),
 ) -> View {
     let list =
         dynamic(move || {
@@ -517,24 +595,38 @@ fn history(
             }
             let rows = Rc::new(rows);
             let count = rows.len();
+            let refs = refs.clone();
             Some(
                 view().flex_1().min_h(px(0.0)).child(
                     virtual_list(count, move |at| {
                         let rows = rows.clone();
                         let commits = commits.clone();
+                        let refs = refs.clone();
                         dynamic(move || {
                             let row = rows.get(at.index())?;
                             let cm = &commits[row.commit];
+                            // Lets the arrow keys scroll to a row on screen.
+                            let handle = element_ref();
+                            refs.borrow_mut().insert(cm.sha.clone(), handle);
+                            let (refs, sha) = (refs.clone(), cm.sha.clone());
+                            cleanup(move || {
+                                let mut refs = refs.borrow_mut();
+                                if refs.get(&sha) == Some(&handle) {
+                                    refs.remove(&sha);
+                                }
+                            });
                             Some(
                                 view()
                                     .child(row.day.clone().map(|day| {
                                         section(day).px(px(14.0)).pt(px(10.0)).pb(px(4.0))
                                     }))
+                                    .element_ref(&handle)
                                     .child(commit_row(cm, shown)),
                             )
                         })
                     })
                     .estimated_item_size(px(62.0))
+                    .element_ref(&list_ref)
                     .flex_1(),
                 ),
             )
@@ -625,14 +717,38 @@ fn commit_row(cm: &Commit, shown: Signal<Shown>) -> View {
         )
 }
 
+/// The project's merge requests and which one the diff column shows.
+#[derive(Clone, Copy)]
+struct MrState {
+    mrs: Memo<Rc<Vec<MergeRequest>>>,
+    tab: Signal<usize>,
+    chosen: Signal<Option<u64>>,
+    kind: RemoteKind,
+    /// The diff's switches: 0 lines, 1 words, 2 characters; 0 split, 1 unified.
+    inline: Signal<usize>,
+    layout: Signal<usize>,
+}
+
+/// The diff, and over it, when its tab is chosen, the merge request panel: the
+/// diff stays below with its scroll, and both keep the column's full width.
 fn diff_panel(
     key: Memo<Option<WorktreeKey>>,
     changes: Signal<Load<Rc<Changes>>>,
     commits: Signal<Load<Rc<Vec<Commit>>>>,
     shown: Signal<Shown>,
+    mr: MrState,
 ) -> View {
-    let inline = signal(2usize);
-    let layout = signal(1usize);
+    let MrState {
+        mrs,
+        tab,
+        chosen,
+        kind,
+        inline,
+        layout,
+    } = mr;
+    let has_mrs = computed(move || mrs.with(|l| !l.is_empty()));
+    let mr_tab = computed(move || tab.get() == 1 && has_mrs.get());
+    let branch = computed(move || key.with(|k| k.as_ref().and_then(|k| k.branch.clone())));
     let dref = component_ref::<DiffView>();
     let extra = chosen_diff(key, shown);
     // Scrolls to the chosen file once the DiffView shows the worktree's patch.
@@ -646,8 +762,25 @@ fn diff_panel(
             }
         });
     });
-    let header = diff_header(changes, commits, shown);
+    let header = dynamic(move || (!mr_tab.get()).then(|| diff_header(changes, commits, shown)));
     let body = diff_body(key, changes, extra, shown, dref, (inline, layout));
+    let tabs: &'static [&'static str] = if kind == RemoteKind::GitHub {
+        &["Changes", "Pull request"]
+    } else {
+        &["Changes", "Merge request"]
+    };
+    let overlay = dynamic(move || {
+        mr_tab.get().then(|| {
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .bg(c(BG))
+                .child(panel(&mrs.get(), chosen, branch.get().as_deref()))
+        })
+    });
     view()
         .flex_1()
         .min_w(px(0.0))
@@ -662,8 +795,12 @@ fn diff_panel(
                 .px(px(16.0))
                 .border_b_1()
                 .border_color(hairline())
+                .child(dynamic(move || has_mrs.get().then(|| pill_switch(tabs, tab, 22.0, 12.0))))
                 .child(header)
                 .child(dynamic(move || {
+                    if mr_tab.get() {
+                        return None;
+                    }
                     // The switches only change the DiffView, not plain lines.
                     let plain = match shown.get() {
                         Shown::BigFile(_) => true,
@@ -680,7 +817,14 @@ fn diff_panel(
                     })
                 })),
         )
-        .child(view().flex_1().min_h(px(0.0)).child(body))
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .relative()
+                .child(body)
+                .child(overlay),
+        )
 }
 
 /// The diff itself: the `DiffView`, plain lines, or a message.
@@ -969,4 +1113,117 @@ fn diff_classes() -> DiffViewClasses {
     classes.separator = Some("bg-primary/10 text-muted-foreground".into());
     classes.file_header = Some("bg-secondary".into());
     classes
+}
+
+/// The history rows on screen, by commit sha.
+type CommitRows = Rc<RefCell<HashMap<String, ElementRef>>>;
+
+struct Keys {
+    project: Memo<Option<Project>>,
+    worktree: Signal<Option<PathBuf>>,
+    key: Memo<Option<WorktreeKey>>,
+    commits: Signal<Load<Rc<Vec<Commit>>>>,
+    shown: Signal<Shown>,
+    state: MrState,
+    rows: CommitRows,
+    history_list: ElementRef,
+}
+
+/// The project screen's keys. The arrows and Escape wait while a text field
+/// has the keyboard; a focused diff keeps its own arrow keys.
+fn bind_keys(ctx: &Ctx, k: Keys) {
+    let not_editing = KeyOptions {
+        when: nsh_core::keymap::When::NotEditing,
+        ..KeyOptions::default()
+    };
+    let open = ctx.open;
+    on_key_with("escape", not_editing, move |_| open.set(None));
+    let Keys {
+        project,
+        worktree,
+        key,
+        commits,
+        shown,
+        state,
+        rows,
+        history_list,
+    } = k;
+    let step = Rc::new(move |down: bool| {
+        let Load::Ready(list) = commits.get_untracked() else {
+            return;
+        };
+        if list.is_empty() {
+            return;
+        }
+        let at = shown.with_untracked(|s| match s {
+            Shown::Commit(sha) => list.iter().position(|c| c.sha == *sha),
+            _ => None,
+        });
+        let next = match at {
+            Some(i) if down => (i + 1).min(list.len() - 1),
+            Some(i) => i.saturating_sub(1),
+            None => 0,
+        };
+        let sha = list[next].sha.clone();
+        shown.set(Shown::Commit(sha.clone()));
+        let row = rows.borrow().get(&sha).copied();
+        match row {
+            Some(row) => {
+                let mut options = RevealOptions::default();
+                options.vertical = ScrollAlignment::Nearest;
+                options.animated = false;
+                row.reveal(options);
+            }
+            None => history_list.scroll_to_index(
+                u32::try_from(next).unwrap_or(u32::MAX),
+                percentage(0.5),
+                Points(0.0),
+                false,
+            ),
+        }
+    });
+    let repeat = KeyOptions {
+        repeat: true,
+        ..not_editing
+    };
+    let up = step.clone();
+    on_key_with("down", repeat, move |_| step(true));
+    on_key_with("up", repeat, move |_| up(false));
+    let MrState {
+        mrs,
+        tab,
+        inline,
+        layout,
+        ..
+    } = state;
+    on_key("shift+mod+d", move |_| layout.update(|l| *l = 1 - *l));
+    on_key("mod+l", move |_| inline.update(|i| *i = (*i + 1) % 3));
+    on_key("shift+mod+l", move |_| inline.update(|i| *i = (*i + 2) % 3));
+    on_key("shift+mod+m", move |_| {
+        if mrs.with_untracked(|l| !l.is_empty()) {
+            tab.update(|t| *t = 1 - *t);
+        }
+    });
+    on_key("shift+mod+w", move |_| {
+        let Some(p) = project.get_untracked() else {
+            return;
+        };
+        let current = key.with_untracked(|k| k.as_ref().map(|k| k.path.clone()));
+        let at = p
+            .worktrees
+            .iter()
+            .position(|w| Some(&w.path) == current.as_ref());
+        let next = at.map_or(0, |i| (i + 1) % p.worktrees.len().max(1));
+        if let Some(w) = p.worktrees.get(next) {
+            worktree.set(Some(w.path.clone()));
+        }
+    });
+    let ctx = ctx.clone();
+    on_key("mod+o", move |_| {
+        let Some(p) = project.get_untracked() else {
+            return;
+        };
+        let branch = key.with_untracked(|k| k.as_ref().and_then(|k| k.branch.clone()));
+        crate::keys::open_online(&ctx, &p, branch.as_deref());
+    });
 }

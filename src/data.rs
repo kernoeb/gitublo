@@ -4,10 +4,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use gitublo_core::{BigFile, ChangedFile, Commit, DEBOUNCE, Hosts, Project, Watcher};
+use gitublo_core::{BigFile, ChangedFile, Commit, DEBOUNCE, Hosts, MergeRequest, Project, Watcher};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -79,18 +79,27 @@ pub enum Event {
 /// then the watcher, which reloads a project when it changes.
 /// Drop the receiver to stop it.
 #[must_use]
-pub fn start(roots: Vec<PathBuf>, options: ScanOptions) -> UnboundedReceiver<Event> {
+pub fn start(
+    roots: Vec<PathBuf>,
+    options: ScanOptions,
+    store: Arc<CacheStore>,
+) -> UnboundedReceiver<Event> {
     let (tx, rx) = unbounded_channel();
     let spawned = std::thread::Builder::new()
         .name("gitublo-loader".into())
-        .spawn(move || run_loader(&roots, &options, &tx));
+        .spawn(move || run_loader(&roots, &options, &store, &tx));
     if let Err(e) = spawned {
         log::error!("cannot start the loader thread: {e}");
     }
     rx
 }
 
-fn run_loader(roots: &[PathBuf], options: &ScanOptions, tx: &UnboundedSender<Event>) {
+fn run_loader(
+    roots: &[PathBuf],
+    options: &ScanOptions,
+    store: &CacheStore,
+    tx: &UnboundedSender<Event>,
+) {
     let named: Vec<(PathBuf, String)> = roots
         .iter()
         .map(|r| {
@@ -144,18 +153,18 @@ fn run_loader(roots: &[PathBuf], options: &ScanOptions, tx: &UnboundedSender<Eve
     // By path, so the list keeps the same order from one launch to the next.
     let mut all: Vec<Project> = projects.values().cloned().collect();
     all.sort_by(|a, b| a.path.cmp(&b.path));
-    save_cache(roots, &all);
+    store.save_projects(&all);
     if tx.send(Event::Scanned(all.clone())).is_err() {
         return;
     }
     release_free_memory();
-    watch(roots, options, tx, projects, &all);
+    watch(options, store, tx, projects, &all);
 }
 
 /// Reloads a project each time the watcher says it changed, and sends it.
 fn watch(
-    roots: &[PathBuf],
     options: &ScanOptions,
+    store: &CacheStore,
     tx: &UnboundedSender<Event>,
     mut projects: HashMap<String, Project>,
     all: &[Project],
@@ -204,7 +213,7 @@ fn watch(
         }
         let mut all: Vec<Project> = projects.values().cloned().collect();
         all.sort_by(|a, b| a.path.cmp(&b.path));
-        save_cache(roots, &all);
+        store.save_projects(&all);
         if worktrees_moved && let Err(e) = watcher.set_projects(&all) {
             log::warn!("watch: {e}");
         }
@@ -239,23 +248,21 @@ pub fn merge(list: &mut Vec<Project>, scanned: Vec<Project>) -> bool {
     changed
 }
 
-/// Bump it when `Project` changes shape: an old cache is then ignored.
-const CACHE_VERSION: u32 = 1;
+/// Bump it when `Project` or `MergeRequest` changes shape: an old cache is then ignored.
+const CACHE_VERSION: u32 = 2;
 
-/// The last list of projects, shown at launch while the scan runs again.
+/// Open merge requests by project id.
+pub type MergeRequests = HashMap<String, Vec<MergeRequest>>;
+
+/// The last list of projects and their merge requests, shown at launch while
+/// the scan runs again.
 #[derive(Deserialize)]
 struct Cache {
     /// The scan roots it was made for: other roots ignore it.
     roots: Vec<PathBuf>,
     projects: Vec<Project>,
-}
-
-/// `Cache` as written: borrowed, so saving copies no project.
-#[derive(Serialize)]
-struct CacheOut<'a> {
-    version: u32,
-    roots: &'a [PathBuf],
-    projects: &'a [Project],
+    #[serde(default)]
+    merge_requests: MergeRequests,
 }
 
 #[must_use]
@@ -271,10 +278,10 @@ pub fn cache_path() -> PathBuf {
     base.join("gitublo").join("projects.json")
 }
 
-/// The cached projects for these roots. None when there is no cache, or it
+/// What the cache holds for these roots. None when there is no cache, or it
 /// is from another version, other roots, or cannot be read.
 #[must_use]
-pub fn load_cache(roots: &[PathBuf]) -> Option<Vec<Project>> {
+pub fn load_cache(roots: &[PathBuf]) -> Option<(Vec<Project>, MergeRequests)> {
     let path = cache_path();
     let bytes = std::fs::read(&path).ok()?;
     parse_cache(&bytes, roots).unwrap_or_else(|e| {
@@ -283,7 +290,10 @@ pub fn load_cache(roots: &[PathBuf]) -> Option<Vec<Project>> {
     })
 }
 
-fn parse_cache(bytes: &[u8], roots: &[PathBuf]) -> serde_json::Result<Option<Vec<Project>>> {
+fn parse_cache(
+    bytes: &[u8],
+    roots: &[PathBuf],
+) -> serde_json::Result<Option<(Vec<Project>, MergeRequests)>> {
     // The version first: a cache of another version may not parse as `Cache`.
     #[derive(Deserialize)]
     struct Version {
@@ -293,26 +303,72 @@ fn parse_cache(bytes: &[u8], roots: &[PathBuf]) -> serde_json::Result<Option<Vec
         return Ok(None);
     }
     let c: Cache = serde_json::from_slice(bytes)?;
-    Ok((c.roots == roots).then_some(c.projects))
+    Ok((c.roots == roots).then_some((c.projects, c.merge_requests)))
 }
 
-fn save_cache(roots: &[PathBuf], projects: &[Project]) {
-    let path = cache_path();
-    let write = || -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let cache = CacheOut {
-            version: CACHE_VERSION,
+/// Writes the cache. The loader thread gives the projects and the forge thread
+/// the merge requests, each at its own pace; the store keeps the other half.
+pub struct CacheStore {
+    roots: Vec<PathBuf>,
+    /// Projects already as JSON: smaller than a copy of the list.
+    state: Mutex<(String, MergeRequests)>,
+}
+
+impl CacheStore {
+    #[must_use]
+    pub fn new(roots: Vec<PathBuf>, merge_requests: MergeRequests) -> CacheStore {
+        CacheStore {
             roots,
-            projects,
+            state: Mutex::new(("[]".to_owned(), merge_requests)),
+        }
+    }
+
+    fn save_projects(&self, projects: &[Project]) {
+        let Ok(json) = serde_json::to_string(projects) else {
+            return;
         };
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&cache)?)?;
-        std::fs::rename(&tmp, &path)
-    };
-    if let Err(e) = write() {
-        log::warn!("{}: {e}", path.display());
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.0 = json;
+        self.write(&state);
+    }
+
+    /// Replaces the merge requests of the projects in `fetched`.
+    pub fn save_merge_requests(&self, fetched: &[(String, Vec<MergeRequest>)]) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for (id, list) in fetched {
+            state.1.insert(id.clone(), list.clone());
+        }
+        // Projects are still unknown until the scan's end: a write now would lose them.
+        if state.0 != "[]" {
+            self.write(&state);
+        }
+    }
+
+    fn text(
+        &self,
+        (projects, merge_requests): &(String, MergeRequests),
+    ) -> serde_json::Result<String> {
+        Ok(format!(
+            r#"{{"version":{CACHE_VERSION},"roots":{},"projects":{projects},"merge_requests":{}}}"#,
+            serde_json::to_string(&self.roots)?,
+            serde_json::to_string(merge_requests)?,
+        ))
+    }
+
+    /// Called with the lock held, so two writes never mix.
+    fn write(&self, state: &(String, MergeRequests)) {
+        let path = cache_path();
+        let write = || -> std::io::Result<()> {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, self.text(state)?)?;
+            std::fs::rename(&tmp, &path)
+        };
+        if let Err(e) = write() {
+            log::warn!("{}: {e}", path.display());
+        }
     }
 }
 
@@ -665,18 +721,19 @@ mod tests {
     fn cache_round_trip_and_mismatch() {
         let roots = vec![PathBuf::from("/r")];
         let projects = vec![project("a", "main")];
-        let text = serde_json::to_vec(&CacheOut {
-            version: CACHE_VERSION,
-            roots: &roots,
-            projects: &projects,
-        })
-        .unwrap();
-        assert_eq!(parse_cache(&text, &roots).unwrap(), Some(projects));
+        let mrs: MergeRequests = HashMap::from([("a".to_owned(), Vec::new())]);
+        let store = CacheStore::new(roots.clone(), mrs.clone());
+        let state = (serde_json::to_string(&projects).unwrap(), mrs.clone());
+        let text = store.text(&state).unwrap();
         assert_eq!(
-            parse_cache(&text, &[PathBuf::from("/other")]).unwrap(),
+            parse_cache(text.as_bytes(), &roots).unwrap(),
+            Some((projects, mrs))
+        );
+        assert_eq!(
+            parse_cache(text.as_bytes(), &[PathBuf::from("/other")]).unwrap(),
             None
         );
-        let old = br#"{"version":0,"projects":"another shape"}"#;
+        let old = br#"{"version":1,"projects":"another shape"}"#;
         assert_eq!(parse_cache(old, &roots).unwrap(), None);
         assert!(parse_cache(b"{not json", &roots).is_err());
     }

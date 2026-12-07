@@ -2,19 +2,20 @@
 
 use std::rc::Rc;
 
-use gitublo_core::Project;
+use gitublo_core::{MergeStatus, PipelineStatus, Project};
 use nsh_core::element::desktop::{MenuItem, popup_menu, title_bar as window_title_bar};
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 
-use crate::Ctx;
-use crate::data::Prefs;
+use crate::data::{MergeRequests, Prefs};
 use crate::icons;
+use crate::merge_requests::{local, mr_line, of_branch};
 use crate::style::{
-    ACCENT, AMBER, CHROME, DIM, FG, FG2, FIELD, GREEN, MUTED, RED, TABLE, ago, ago_long, c, ca,
-    changed, day_label, hairline, now, plural, tilde, white_a,
+    ACCENT, AMBER, CHROME, DIM, FG, FG2, FIELD, GREEN, MUTED, PURPLE, RED, TABLE, ago, ago_long, c,
+    ca, changed, day_label, hairline, now, plural, tilde, white_a,
 };
 use crate::widgets::{commit_line, dot, label, mono, pill_switch, section, tile};
+use crate::{Ctx, Focus};
 
 const SIDEBAR_W: f32 = 236.0;
 const ROW_H: f32 = 52.0;
@@ -24,12 +25,14 @@ const SKELETON_ROWS: usize = 30;
 /// The "Needs attention" strip keeps this height whatever it holds.
 const ALERTS_H: f32 = 86.0;
 const ALERT_SLOTS: usize = 4;
+const MR_W: f32 = 200.0;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Filter {
     All,
     Changes,
     NotPushed,
+    MergeRequests,
     Behind,
     Idle,
     Hidden,
@@ -42,6 +45,7 @@ impl Filter {
             Filter::All => "All projects",
             Filter::Changes => "With changes",
             Filter::NotPushed => "Not pushed",
+            Filter::MergeRequests => "Open merge requests",
             Filter::Behind => "Behind upstream",
             Filter::Idle => "Idle for 30 days",
             Filter::Hidden => "Hidden",
@@ -50,7 +54,7 @@ impl Filter {
         .to_owned()
     }
 
-    fn keeps(&self, p: &Project, prefs: &Prefs) -> bool {
+    fn keeps(&self, p: &Project, prefs: &Prefs, mrs: &MergeRequests) -> bool {
         if prefs.is_hidden(&p.id) != (*self == Filter::Hidden) {
             return false;
         }
@@ -58,6 +62,7 @@ impl Filter {
             Filter::All | Filter::Hidden => true,
             Filter::Changes => changed(&p.changes) > 0,
             Filter::NotPushed => p.sync.is_some_and(|s| s.ahead > 0),
+            Filter::MergeRequests => mrs.get(&p.id).is_some_and(|l| local(p, l).next().is_some()),
             Filter::Behind => p.sync.is_some_and(|s| s.behind > 0),
             Filter::Idle => is_idle(p),
             Filter::Category(name) => prefs.category(p) == name,
@@ -76,6 +81,7 @@ fn is_idle(p: &Project) -> bool {
 fn visible_rows(
     projects: &[Project],
     prefs: &Prefs,
+    mrs: &MergeRequests,
     filter: &Filter,
     query: &str,
     sort: usize,
@@ -84,7 +90,7 @@ fn visible_rows(
     let mut rows: Vec<usize> = projects
         .iter()
         .enumerate()
-        .filter(|(_, p)| filter.keeps(p, prefs))
+        .filter(|(_, p)| filter.keeps(p, prefs, mrs))
         .filter(|(_, p)| {
             q.is_empty()
                 || p.name.to_lowercase().contains(&q)
@@ -110,12 +116,20 @@ fn visible_rows(
 
 pub fn dashboard(ctx: &Ctx) -> View {
     let (filter, query, sort) = (ctx.filter, ctx.query, ctx.sort);
-    let (projects, prefs) = (ctx.projects, ctx.prefs);
+    let (projects, prefs, mrs) = (ctx.projects, ctx.prefs, ctx.mrs);
     let rows = computed(move || {
         let f = filter.get();
         let q = query.get();
         let s = sort.get();
-        Rc::new(prefs.with(|pr| projects.with(|ps| visible_rows(ps, pr, &f, &q, s))))
+        // Only the "Open merge requests" view depends on them.
+        let rows = |m: &MergeRequests| {
+            prefs.with(|pr| projects.with(|ps| visible_rows(ps, pr, m, &f, &q, s)))
+        };
+        Rc::new(if f == Filter::MergeRequests {
+            mrs.with(rows)
+        } else {
+            rows(&MergeRequests::new())
+        })
     });
     // Placeholders until the first list arrives, from the cache or the scan.
     let progress = ctx.progress;
@@ -126,14 +140,94 @@ pub fn dashboard(ctx: &Ctx) -> View {
             SKELETON_ROWS
         }
     });
+    let list = element_ref();
+    bind_keys(ctx, rows, list);
     view().flex_1().child(title_bar(ctx, query)).child(
         view()
             .flex_1()
             .flex_row()
             .min_h(px(0.0))
             .child(sidebar(ctx))
-            .child(main(ctx, rows, skeletons)),
+            .child(main(ctx, rows, skeletons, list)),
     )
+}
+
+/// The arrows move the selected row, Enter opens it. They work from the
+/// search field too: type, then pick a project without the mouse.
+fn bind_keys(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, list: ElementRef) {
+    let always = KeyOptions {
+        when: nsh_core::keymap::When::Always,
+        ..KeyOptions::default()
+    };
+    let (projects, selected) = (ctx.projects, ctx.selected);
+    let id_at = move |at: usize| {
+        let i = rows.with_untracked(|r| r.get(at).copied())?;
+        projects.with_untracked(|ps| ps.get(i).map(|p| p.id.clone()))
+    };
+    let position = move || {
+        let id = selected.get_untracked()?;
+        rows.with_untracked(|r| {
+            projects.with_untracked(|ps| r.iter().position(|i| ps[*i].id == id))
+        })
+    };
+    let step = move |down: bool| {
+        let count = rows.with_untracked(|r| r.len());
+        if count == 0 {
+            return;
+        }
+        let next = match position() {
+            Some(at) if down => (at + 1).min(count - 1),
+            Some(at) => at.saturating_sub(1),
+            None => 0,
+        };
+        selected.set(id_at(next));
+        reveal(list, next);
+    };
+    let repeat = KeyOptions {
+        repeat: true,
+        ..always
+    };
+    on_key_with("down", repeat, move |_| step(true));
+    on_key_with("up", repeat, move |_| step(false));
+    let open = ctx.open;
+    let open_selected = move |_: &str| {
+        let id = position().map_or_else(|| id_at(0), id_at);
+        if let Some(id) = id {
+            open.set(Some(id));
+        }
+    };
+    on_key_with("enter", always, open_selected);
+    on_key("mod+down", open_selected);
+    // A new filter, sort or search starts from no selection.
+    let (filter, query, sort) = (ctx.filter, ctx.query, ctx.sort);
+    let first = std::cell::Cell::new(true);
+    effect(move || {
+        let _ = (filter.get(), query.get(), sort.get());
+        if !first.replace(false) {
+            untracked(|| selected.set(None));
+        }
+    });
+}
+
+/// Scrolls the list so the row `at` shows, only when it is out of view.
+fn reveal(list: ElementRef, at: usize) {
+    spawn(async move {
+        let (Some(pos), Some(size)) = (list.measure_scroll_position().await, list.measure().await)
+        else {
+            return;
+        };
+        let row = f64::from(ROW_H);
+        let top = f64::from(pos.index) * row + f64::from(pos.offset.0);
+        let height = f64::from(size.frame.size.height.0);
+        let index = u32::try_from(at).unwrap_or(u32::MAX);
+        let start = f64::from(index) * row;
+        let end = start + row;
+        if start < top {
+            list.scroll_to_index(index, percentage(0.0), Points(0.0), false);
+        } else if end > top + height {
+            list.scroll_to_index(index, percentage(1.0), Points(0.0), false);
+        }
+    });
 }
 
 fn status_text(ctx: &Ctx) -> String {
@@ -156,6 +250,19 @@ fn status_text(ctx: &Ctx) -> String {
 fn title_bar(ctx: &Ctx, query: Signal<String>) -> View {
     let status = ctx.clone();
     let progress = ctx.progress;
+    let field = ctx.search_field;
+    // Escape clears the field, then leaves it. The field's own listener: a
+    // focused text field keeps Escape from the app's key bindings.
+    let escape = move |key: &str| {
+        if key != "Escape" {
+            return;
+        }
+        if query.with_untracked(String::is_empty) {
+            field.blur();
+        } else {
+            query.set(String::new());
+        }
+    };
     view()
         .h(px(44.0))
         .flex_none()
@@ -185,13 +292,24 @@ fn title_bar(ctx: &Ctx, query: Signal<String>) -> View {
                 .child(icons::search(14.0, c(MUTED)))
                 .child(
                     input()
+                        .element_ref(&field)
+                        .on_key_press(escape)
                         .flex_1()
                         .text_size(px(13.0))
                         .text_color(c(FG))
-                        .default_value(query.get_untracked())
+                        .value(move || query.get())
                         .placeholder("Search projects, branches, commits")
                         .placeholder_color(rgb(MUTED).to_hsla())
                         .on_change(move |t: &str| query.set(t.to_owned())),
+                )
+                .child(
+                    text(key_label("mod+k"))
+                        .text_size(px(11.0))
+                        .text_color(c(DIM))
+                        .px(px(5.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(white_a(0.10)),
                 ),
         )
         .child(view().flex_1())
@@ -237,8 +355,10 @@ fn sidebar(ctx: &Ctx) -> View {
     let lists = {
         let ctx = ctx.clone();
         dynamic(move || {
-            ctx.projects
-                .with(|ps| ctx.prefs.with(|prefs| side_lists(&ctx, ps, prefs)))
+            ctx.projects.with(|ps| {
+                ctx.prefs
+                    .with(|prefs| ctx.mrs.with(|mrs| side_lists(&ctx, ps, prefs, mrs)))
+            })
         })
     };
     view()
@@ -279,14 +399,15 @@ fn sidebar(ctx: &Ctx) -> View {
         )
 }
 
-fn side_lists(ctx: &Ctx, ps: &[Project], prefs: &Prefs) -> View {
+fn side_lists(ctx: &Ctx, ps: &[Project], prefs: &Prefs, mrs: &MergeRequests) -> View {
     let filter = ctx.filter;
-    let count = |f: Filter| ps.iter().filter(|p| f.keeps(p, prefs)).count();
+    let count = |f: Filter| ps.iter().filter(|p| f.keeps(p, prefs, mrs)).count();
     let hidden = count(Filter::Hidden);
     let mut views: Vec<(Filter, AdaptiveColor)> = vec![
         (Filter::All, c(ACCENT)),
         (Filter::Changes, c(AMBER)),
         (Filter::NotPushed, c(GREEN)),
+        (Filter::MergeRequests, c(PURPLE)),
         (Filter::Behind, c(MUTED)),
         (Filter::Idle, white_a(0.3)),
     ];
@@ -504,15 +625,42 @@ struct Alert {
     title: String,
     detail: String,
     project: String,
+    /// The merge request the card is about, shown when the project opens.
+    focus: Option<Focus>,
 }
 
 /// What deserves a look, worst first.
-fn alerts(projects: &[Project], prefs: &Prefs) -> Vec<Alert> {
+fn alerts(projects: &[Project], prefs: &Prefs, mrs: &MergeRequests) -> Vec<Alert> {
     let shown: Vec<&Project> = projects
         .iter()
         .filter(|p| !prefs.is_hidden(&p.id))
         .collect();
     let mut out = Vec::new();
+    let (mut failed, mut conflicts) = (Vec::new(), Vec::new());
+    for p in &shown {
+        let Some(list) = mrs.get(&p.id) else { continue };
+        for m in local(p, list) {
+            let card = |kind: &str, color: u32| Alert {
+                kind: kind.into(),
+                color,
+                title: format!("{} · {}", p.name, m.reference()),
+                detail: m.title.clone(),
+                project: p.id.clone(),
+                focus: Some(Focus {
+                    branch: m.source_branch.clone(),
+                    number: m.number,
+                }),
+            };
+            if m.pipeline == Some(PipelineStatus::Failed) {
+                failed.push(card("Pipeline failed", RED));
+            }
+            if m.merge_status == MergeStatus::Conflicts {
+                conflicts.push(card("Conflicts", AMBER));
+            }
+        }
+    }
+    out.append(&mut failed);
+    out.append(&mut conflicts);
     for p in &shown {
         for w in p.worktrees.iter().filter(|w| w.merged && !w.is_main) {
             out.push(Alert {
@@ -521,6 +669,7 @@ fn alerts(projects: &[Project], prefs: &Prefs) -> Vec<Alert> {
                 title: format!("{} · {}", p.name, w.branch.as_deref().unwrap_or("detached")),
                 detail: "Branch merged, worktree still there".into(),
                 project: p.id.clone(),
+                focus: None,
             });
         }
     }
@@ -543,6 +692,7 @@ fn alerts(projects: &[Project], prefs: &Prefs) -> Vec<Alert> {
                 day_label(t)
             ),
             project: p.id.clone(),
+            focus: None,
         });
     }
     for p in &shown {
@@ -553,6 +703,7 @@ fn alerts(projects: &[Project], prefs: &Prefs) -> Vec<Alert> {
                 title: format!("{} · {}", p.name, p.branch),
                 detail: format!("{} behind", plural(s.behind as usize, "commit", "commits")),
                 project: p.id.clone(),
+                focus: None,
             });
         }
     }
@@ -567,6 +718,7 @@ fn alerts(projects: &[Project], prefs: &Prefs) -> Vec<Alert> {
                     plural(s.ahead as usize, "commit", "commits")
                 ),
                 project: p.id.clone(),
+                focus: None,
             });
         }
     }
@@ -591,8 +743,10 @@ fn summary(ps: &[Project], prefs: &Prefs) -> String {
     )
 }
 
-fn alert_card(a: Alert, open: Signal<Option<String>>) -> View {
+fn alert_card(a: Alert, ctx: &Ctx) -> View {
     let id = a.project;
+    let focus = a.focus;
+    let (open, next) = (ctx.open, ctx.focus.clone());
     view()
         .flex_1()
         .min_w(px(0.0))
@@ -605,7 +759,10 @@ fn alert_card(a: Alert, open: Signal<Option<String>>) -> View {
         .bg(c(FIELD))
         .cursor(Cursor::Pointer)
         .hover(|s| s.bg(c(0x25_26_2c)))
-        .on_press(move || open.set(Some(id.clone())))
+        .on_press(move || {
+            next.replace(focus.clone());
+            open.set(Some(id.clone()));
+        })
         .child(
             view()
                 .flex_row()
@@ -654,8 +811,9 @@ fn all_clear() -> View {
         .child(label("Nothing needs attention", 13.0, MUTED))
 }
 
-fn main(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, skeletons: Memo<usize>) -> View {
-    let (projects, prefs, open, progress) = (ctx.projects, ctx.prefs, ctx.open, ctx.progress);
+fn main(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, skeletons: Memo<usize>, list: ElementRef) -> View {
+    let (projects, prefs, mrs, progress) = (ctx.projects, ctx.prefs, ctx.mrs, ctx.progress);
+    let card_ctx = ctx.clone();
     let summary_text = move || {
         if !progress.get().loaded {
             return String::new();
@@ -673,7 +831,7 @@ fn main(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, skeletons: Memo<usize>) -> View {
                     .collect::<Vec<_>>(),
             );
         }
-        let list = prefs.with(|pr| projects.with(|ps| alerts(ps, pr)));
+        let list = prefs.with(|pr| projects.with(|ps| mrs.with(|m| alerts(ps, pr, m))));
         if list.is_empty() {
             return strip.child(all_clear());
         }
@@ -681,7 +839,7 @@ fn main(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, skeletons: Memo<usize>) -> View {
         strip
             .child(
                 list.into_iter()
-                    .map(|a| alert_card(a, open))
+                    .map(|a| alert_card(a, &card_ctx))
                     .collect::<Vec<_>>(),
             )
             .child((0..empty).map(|_| view().flex_1()).collect::<Vec<_>>())
@@ -722,7 +880,7 @@ fn main(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, skeletons: Memo<usize>) -> View {
                 )),
         )
         .child(alert_cards)
-        .child(table(ctx, rows, skeletons))
+        .child(table(ctx, rows, skeletons, list))
 }
 
 /// Column widths, as the mockup's grid: flexible name and commit columns.
@@ -733,9 +891,10 @@ fn columns<
     D: IntoElement,
     E: IntoElement,
     F: IntoElement,
+    G: IntoElement,
 >(
     row: View,
-    cells: (A, B, C, D, E, F),
+    cells: (A, B, C, D, E, F, G),
 ) -> View {
     let cell = |w: f32| view().w(px(w)).flex_none().flex_row().items_center();
     row.flex_row()
@@ -752,21 +911,27 @@ fn columns<
         .child(cell(120.0).child(cells.1))
         .child(cell(92.0).child(cells.2))
         .child(cell(92.0).child(cells.3))
+        .child(cell(MR_W).child(cells.4))
         .child(
             view()
                 .flex_grow(3.0)
                 .basis(px(0.0))
                 .min_w(px(0.0))
-                .child(cells.4),
+                .child(cells.5),
         )
-        .child(cell(120.0).child(cells.5))
+        .child(cell(120.0).child(cells.6))
 }
 
-fn table(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, skeletons: Memo<usize>) -> View {
+fn table(
+    ctx: &Ctx,
+    rows: Memo<Rc<Vec<usize>>>,
+    skeletons: Memo<usize>,
+    list_ref: ElementRef,
+) -> View {
     let head = |s: &'static str| label(s, 11.0, DIM).font_weight(FontWeight::SEMIBOLD);
     let ctx = ctx.clone();
-    let open = ctx.open;
-    let (projects, prefs) = (ctx.projects, ctx.prefs);
+    let (open, selected) = (ctx.open, ctx.selected);
+    let (projects, prefs, mrs) = (ctx.projects, ctx.prefs, ctx.mrs);
     let id_at = move |at: usize| {
         let i = rows.with_untracked(|r| r.get(at).copied())?;
         projects.with_untracked(|ps| ps.get(i).map(|p| p.id.clone()))
@@ -791,6 +956,13 @@ fn table(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, skeletons: Memo<usize>) -> View 
                     .border_b_1()
                     .border_color(white_a(0.05))
                     .cursor(Cursor::Pointer)
+                    .bg(move || {
+                        let on = selected.with(|s| {
+                            s.as_ref()
+                                .is_some_and(|s| id_at(at.index()).as_ref() == Some(s))
+                        });
+                        if on { ca(ACCENT, 0.14) } else { white_a(0.0) }
+                    })
                     .hover(|s| s.bg(white_a(0.04)))
                     .test_id(&format!("row-{}", at.index()))
                     .on_press(move || {
@@ -809,7 +981,8 @@ fn table(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, skeletons: Memo<usize>) -> View 
                             Some(i) => projects.with(|ps| {
                                 let p = &ps[i];
                                 let favourite = prefs.with(|pr| pr.is_favourite(&p.id));
-                                project_row(p, favourite, prefs)
+                                let mr = mrs.with(|m| mr_cell(p, m));
+                                project_row(p, favourite, prefs, mr)
                             }),
                             None => skeleton_row(at.index()),
                         })
@@ -818,6 +991,7 @@ fn table(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, skeletons: Memo<usize>) -> View 
         )
         .estimated_item_size(px(ROW_H))
         .initial_scroll_index(0)
+        .element_ref(&list_ref)
         .flex_1()
     };
     // Made again on a new filter or sort, so the list starts at its top row.
@@ -842,6 +1016,7 @@ fn table(ctx: &Ctx, rows: Memo<Rc<Vec<usize>>>, skeletons: Memo<usize>) -> View 
                 head("Changes"),
                 head("Worktrees"),
                 head("Sync"),
+                head("MR · CI"),
                 head("Last commit"),
                 head("14 days"),
             ),
@@ -880,13 +1055,14 @@ fn skeleton_row(index: usize) -> View {
             bar(60.0, 8.0),
             bar(24.0, 8.0),
             bar(44.0, 8.0),
+            bar(120.0 * w, 8.0),
             bar(260.0 * w, 9.0),
             bar(96.0, 8.0),
         ),
     )
 }
 
-fn project_row(p: &Project, favourite: bool, prefs: Signal<Prefs>) -> View {
+fn project_row(p: &Project, favourite: bool, prefs: Signal<Prefs>, mr: View) -> View {
     let id = p.id.clone();
     let star = view()
         .size(px(18.0))
@@ -983,6 +1159,18 @@ fn project_row(p: &Project, favourite: bool, prefs: Signal<Prefs>) -> View {
         }));
     columns(
         view().flex_1(),
-        (name, changes, worktrees, sync, last, bars),
+        (name, changes, worktrees, sync, mr, last, bars),
     )
+}
+
+/// The merge request of the current branch, or how many others are open.
+fn mr_cell(p: &Project, mrs: &MergeRequests) -> View {
+    let cell = view().flex_1().min_w(px(0.0));
+    let Some(list) = mrs.get(&p.id).filter(|l| !l.is_empty()) else {
+        return cell;
+    };
+    match of_branch(list, &p.branch) {
+        Some(m) => cell.child(mr_line(m, 12.0, true)),
+        None => cell.child(label(format!("{} open", list.len()), 12.0, DIM)),
+    }
 }

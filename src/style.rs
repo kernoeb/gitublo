@@ -16,6 +16,7 @@ pub const ACCENT: u32 = 0x5b_8c_ff;
 pub const GREEN: u32 = 0x3f_b9_50;
 pub const AMBER: u32 = 0xe3_a3_3b;
 pub const RED: u32 = 0xf2_6d_6d;
+pub const PURPLE: u32 = 0xa3_7b_f0;
 
 pub const MONO: &str = "Menlo";
 
