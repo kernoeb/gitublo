@@ -75,6 +75,9 @@ jobs:
             . -> target
             .nsh/rust -> ../../target-package
           cache-on-failure: true
+          # A cache is never saved again under its key: a new key takes in
+          # what `nsh test` builds.
+          prefix-key: v1-rust
 
       - name: Install the NSH CLI
         run: |
@@ -88,8 +91,9 @@ jobs:
           cargo test --workspace
 
       # App.test.tsx in a home folder of test repositories. HOME moves, so the
-      # toolchain paths are given apart.
+      # toolchain paths are given apart. A tag's commit already passed them on main.
       - name: UI tests
+        if: github.ref_type != 'tag' && github.event_name != 'release'
         run: |
           tools/test-home.sh "$RUNNER_TEMP/gitublo-home"
           RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
