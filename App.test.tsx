@@ -44,7 +44,7 @@ test("the command palette opens a project", async () => {
   if (none(app.texts())) return;
   await app.keyboard.press("mod+k");
   await app.waitFor("id:palette-input");
-  expect(app.texts()).toContain("Projects");
+  expect(app.texts()).toContain("Recent");
   await app.type("id:palette-input", ">refresh");
   await app.waitFor("Refresh now");
   await app.clear("id:palette-input");
