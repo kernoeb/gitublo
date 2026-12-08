@@ -121,6 +121,8 @@ pub struct Corpus {
     /// Project names by id, for the commits.
     pub names: HashMap<String, String>,
     pub commits: CommitIndex,
+    /// Project ids opened lately, newest first: they lead before any query.
+    pub recent: Vec<String>,
 }
 
 /// A result with the characters the query matched, as char indices.
@@ -679,7 +681,11 @@ fn first_results(corpus: &Corpus, only_actions: bool, expanded: Option<Group>) -
     };
     for &g in wanted {
         let mut list: Vec<&Entry> = corpus.entries.iter().filter(|e| e.group == g).collect();
-        list.sort_by_key(|e| std::cmp::Reverse(e.rank));
+        let opened = |e: &Entry| match &e.target {
+            Target::Project(id) => corpus.recent.iter().position(|r| r == id),
+            _ => None,
+        };
+        list.sort_by_key(|e| (opened(e).unwrap_or(usize::MAX), std::cmp::Reverse(e.rank)));
         let total = list.len();
         let cap = if expanded == Some(g) || only_actions {
             EXPANDED
@@ -743,6 +749,7 @@ mod tests {
             entries,
             names: HashMap::from([("id-shop".into(), "shop".into())]),
             commits,
+            recent: Vec::new(),
         }
     }
 
@@ -752,6 +759,20 @@ mod tests {
             .find(|(x, _, _)| *x == g)
             .map(|(_, hits, _)| hits.iter().map(|h| h.title.clone()).collect())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn projects_opened_lately_lead_before_any_query() {
+        let mut c = corpus();
+        assert_eq!(
+            titles(&search(&c, "", None), Group::Projects),
+            ["gitublo", "order-service", "shop-site"]
+        );
+        c.recent = vec!["shop-site".into(), "order-service".into()];
+        assert_eq!(
+            titles(&search(&c, "", None), Group::Projects),
+            ["shop-site", "order-service", "gitublo"]
+        );
     }
 
     #[test]

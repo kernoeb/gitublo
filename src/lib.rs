@@ -77,6 +77,8 @@ pub(crate) struct Ctx {
     start_on: Rc<RefCell<Option<String>>>,
     /// The open project's id.
     pub open: Signal<Option<String>>,
+    /// Projects opened lately, newest first.
+    pub recent: Signal<Vec<String>>,
     /// Unix seconds of the last change the watcher reported.
     pub last_change: Signal<Option<i64>>,
     /// How many times the watcher reloaded each project, by id. A reload can
@@ -488,6 +490,7 @@ pub fn App() -> impl IntoElement {
         sheets: add_sheet::Sheets::new(),
         start_on: Rc::new(RefCell::new(start_on)),
         open: signal(None),
+        recent: signal(data::load_recent()),
         last_change: signal(None),
         reloads: signal(HashMap::new()),
         tick: signal(0),
@@ -694,6 +697,21 @@ fn remember_open(ctx: &Ctx) {
         let Some(id) = ctx.open.get() else { return };
         untracked(|| {
             data::save_last_project(&id);
+            // Only once it stays open: moving through the list with the
+            // arrows opens every project on the way.
+            {
+                let (ctx, id) = (ctx.clone(), id.clone());
+                set_timeout(Duration::from_millis(1500), move || {
+                    if ctx
+                        .open
+                        .with_untracked(|o| o.as_deref() == Some(id.as_str()))
+                    {
+                        let list = ctx.recent.with_untracked(|r| data::with_recent(r, &id));
+                        data::save_recent(&list);
+                        ctx.recent.set(list);
+                    }
+                });
+            }
             ctx.read_open.borrow_mut().clear();
             if let Some(p) = ctx.project(&id) {
                 ctx.ask_visibility(&p);

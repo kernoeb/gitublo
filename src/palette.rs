@@ -74,6 +74,7 @@ fn palette(ctx: &Ctx) -> View {
         entries: Vec::new(),
         names: HashMap::new(),
         commits: ctx.commit_index.clone(),
+        recent: Vec::new(),
     })));
     keep_corpus(ctx, corpus);
     run_searches(query, expanded, corpus, results);
@@ -107,7 +108,11 @@ fn palette(ctx: &Ctx) -> View {
             let mut at = 0;
             let mut body = view().py(px(6.0));
             for (g, rows) in groups {
-                body = body.child(section(g.title()).px(px(16.0)).pt(px(8.0)).pb(px(4.0)));
+                let title = match g {
+                    Group::Projects if query.with(|q| q.trim().is_empty()) => "Recent",
+                    _ => g.title(),
+                };
+                body = body.child(section(title).px(px(16.0)).pt(px(8.0)).pb(px(4.0)));
                 for row in rows {
                     let handle = element_ref();
                     refs.borrow_mut().push(handle);
@@ -555,6 +560,7 @@ fn keep_corpus(ctx: &Ctx, corpus: Signal<Same<Arc<Corpus>>>) {
             entries,
             names,
             commits: ctx.commit_index.clone(),
+            recent: ctx.recent.get(),
         })));
     });
 }

@@ -472,6 +472,41 @@ pub fn save_last_project(id: &str) {
     }
 }
 
+/// Projects opened lately, newest first, as ⌘K lists them before any search.
+pub const RECENT: usize = 10;
+
+#[must_use]
+pub fn load_recent() -> Vec<String> {
+    std::fs::read_to_string(cache_dir().join("recent-projects"))
+        .map(|text| {
+            text.lines()
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn save_recent(ids: &[String]) {
+    let path = cache_dir().join("recent-projects");
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(cache_dir())?;
+        std::fs::write(&path, ids.join("\n"))
+    };
+    if let Err(e) = write() {
+        log::warn!("{}: {e}", path.display());
+    }
+}
+
+/// `recent` with `id` first, at most `RECENT` long.
+#[must_use]
+pub fn with_recent(recent: &[String], id: &str) -> Vec<String> {
+    std::iter::once(id.to_owned())
+        .chain(recent.iter().filter(|r| *r != id).cloned())
+        .take(RECENT)
+        .collect()
+}
+
 #[must_use]
 pub fn cache_path() -> PathBuf {
     cache_dir().join("projects.json")
@@ -1104,6 +1139,14 @@ mod tests {
             remote: None,
             default_branch: None,
         }
+    }
+
+    #[test]
+    fn a_project_opened_again_moves_first() {
+        let r = with_recent(&["a".into(), "b".into(), "c".into()], "c");
+        assert_eq!(r, ["c", "a", "b"]);
+        let long: Vec<String> = (0..RECENT).map(|i| i.to_string()).collect();
+        assert_eq!(with_recent(&long, "new").len(), RECENT);
     }
 
     #[test]

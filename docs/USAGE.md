@@ -14,7 +14,7 @@ The project list is always on the left. The project you pick fills the rest.
 - **History**: the commits of the branch, with their type, their authors and their profile pictures from GitLab, GitHub or Gravatar. Select a commit to read its full message and its files.
 - **Diffs down to the character**: one file at a time, unified or side by side, with changes highlighted by line, word or character. **Diff options** also hides whitespace changes, wraps long lines or shows the whole file. Gitublo keeps your choices.
 - **Automatic refresh**: Gitublo watches your repositories and updates as soon as a file changes, even when its window is in the background.
-- **Find anything**: press ⌘K, or click **Find a project**, to find a project, a branch, a merge request, one of the last 200 commits of each project, or an action. Letters can be skipped and one typo is forgiven: `gtblo` and `gitbulo` both find `gitublo`.
+- **Find anything**: press ⌘K, or click **Find a project**, to find a project, a branch, a merge request, one of the last 200 commits of each project, or an action. Letters can be skipped and one typo is forgiven: `gtblo` and `gitbulo` both find `gitublo`. Before you type, it lists the projects you opened lately, under **Recent**.
 
 ## Big files
 
