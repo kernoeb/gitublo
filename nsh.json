@@ -11,5 +11,9 @@
     "macos": "assets/icon-macos.png",
     "linux": "assets/icon.png",
     "windows": "assets/icon.png"
+  },
+  "updater": {
+    "github": "kernoeb/gitublo",
+    "publicKey": "rlkbvRZAn/iHziWQlJvX3yEkdMbLoIBQN4zG34vxZEY="
   }
 }

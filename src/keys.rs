@@ -108,11 +108,14 @@ pub fn menu(ctx: &Ctx) {
     let refresh = ctx.clone();
     let (changed, all) = (ctx.clone(), ctx.clone());
     let help = ctx.help;
+    let updates = ctx.clone();
     set_application_menu(vec![
         MenuItem::submenu(
             "Gitublo",
             [
                 MenuItem::role(MenuRole::About),
+                MenuItem::new("Check for updates…")
+                    .on_select(move || updates.updates.check(&updates, true)),
                 MenuItem::separator(),
                 MenuItem::role(MenuRole::Hide),
                 MenuItem::role(MenuRole::HideOthers),

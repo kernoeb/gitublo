@@ -28,6 +28,7 @@ jobs:
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       zip: ${{ steps.version.outputs.zip }}
+      update: ${{ steps.version.outputs.update }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,21 +49,32 @@ jobs:
             push) [ "$REF_TYPE" = tag ] && tag="$REF_NAME" ;;
           esac
           if [ -n "$tag" ]; then
-            echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+            version="${tag#v}"
             zip="Gitublo-$tag-macos-arm64.zip"
           else
-            echo "VERSION=0.0.0-${SHA:0:7}" >> "$GITHUB_ENV"
+            # A "g" keeps it semver: an all-digit hash with a leading zero is not.
+            version="0.0.0-g${SHA:0:7}"
             zip="Gitublo-${SHA:0:7}-macos-arm64.zip"
           fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "zip=$zip" >> "$GITHUB_OUTPUT"
+          echo "update=Gitublo-$version-macos-aarch64.tar.gz" >> "$GITHUB_OUTPUT"
 
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
 
+      # `nsh package` builds the release runner in its own workspace, .nsh/rust,
+      # which exists only once it ran. Its own target folder keeps rust-cache
+      # from deleting one workspace's crates while it cleans the other's.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            .nsh/rust -> ../../target-package
+          cache-on-failure: true
 
       - name: Install the NSH CLI
         run: |
@@ -76,8 +88,14 @@ jobs:
           cargo test --workspace
 
       # No paid Apple account: the app is signed ad hoc, so macOS quarantines a download.
+      # With "updater" in nsh.json, it also writes the archive the app updates from.
       - name: Package
-        run: nsh package --target macos --app-version "$VERSION"
+        env:
+          UPDATE: ${{ steps.version.outputs.update }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-package
+        run: |
+          nsh package --target macos --app-version "$VERSION"
+          mv ".nsh/out/$UPDATE" .
 
       # ditto keeps the bundle's signature and attributes, which a plain zip loses.
       - name: Zip the app
@@ -88,7 +106,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.version.outputs.zip }}
-          path: ${{ steps.version.outputs.zip }}
+          path: |
+            ${{ steps.version.outputs.zip }}
+            ${{ steps.version.outputs.update }}
           if-no-files-found: error
 
   linux:
@@ -97,6 +117,7 @@ jobs:
     outputs:
       tar: ${{ steps.version.outputs.tar }}
       deb: ${{ steps.version.outputs.deb }}
+      update: ${{ steps.version.outputs.update }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -117,16 +138,19 @@ jobs:
             push) [ "$REF_TYPE" = tag ] && tag="$REF_NAME" ;;
           esac
           if [ -n "$tag" ]; then
-            echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+            version="${tag#v}"
             tar="Gitublo-$tag-linux-x86_64.tar.gz"
             deb="gitublo-$tag-amd64.deb"
           else
-            echo "VERSION=0.0.0-${SHA:0:7}" >> "$GITHUB_ENV"
+            # A "g" keeps it semver: an all-digit hash with a leading zero is not.
+            version="0.0.0-g${SHA:0:7}"
             tar="Gitublo-${SHA:0:7}-linux-x86_64.tar.gz"
             deb="gitublo-${SHA:0:7}-amd64.deb"
           fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "tar=$tar" >> "$GITHUB_OUTPUT"
           echo "deb=$deb" >> "$GITHUB_OUTPUT"
+          echo "update=Gitublo-$version-linux-x86_64.tar.gz" >> "$GITHUB_OUTPUT"
 
       # Ubuntu 24.04 ships GTK 4.14, the oldest NSH supports, and an old enough glibc
       # for current desktops. NSH builds against GTK 4, Pango and WebKitGTK 6.0.
@@ -141,7 +165,15 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
 
+      # `nsh package` builds the release runner in its own workspace, .nsh/rust,
+      # which exists only once it ran. Its own target folder keeps rust-cache
+      # from deleting one workspace's crates while it cleans the other's.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            .nsh/rust -> ../../target-package
+          cache-on-failure: true
 
       - name: Install the NSH CLI
         run: |
@@ -153,15 +185,23 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
-      # Writes .nsh/out/Gitublo.tar.gz and a .deb that pulls GTK 4 and WebKitGTK with it.
+      # Writes .nsh/out/Gitublo.tar.gz, a .deb that pulls GTK 4 and WebKitGTK with
+      # it, and the archive the app updates from.
       - name: Package
         env:
           TAR: ${{ steps.version.outputs.tar }}
           DEB: ${{ steps.version.outputs.deb }}
+          UPDATE: ${{ steps.version.outputs.update }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-package
         run: |
           nsh package --target linux --format deb --app-version "$VERSION"
-          mv .nsh/out/Gitublo.tar.gz "$TAR"
           mv .nsh/out/*.deb "$DEB"
+          mv ".nsh/out/$UPDATE" .
+          if [ -f .nsh/out/Gitublo.tar.gz ]; then
+            mv .nsh/out/Gitublo.tar.gz "$TAR"
+          else
+            cp "$UPDATE" "$TAR"
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -169,16 +209,28 @@ jobs:
           path: |
             ${{ steps.version.outputs.tar }}
             ${{ steps.version.outputs.deb }}
+            ${{ steps.version.outputs.update }}
           if-no-files-found: error
 
   publish:
     needs: [macos, linux]
     if: needs.macos.outputs.tag != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.macos.outputs.tag }}
     steps:
+      # update-manifest reads the app's id and version from nsh.json.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: nsh.json
+          sparse-checkout-cone-mode: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.macos.outputs.zip }}
@@ -187,16 +239,97 @@ jobs:
         with:
           name: ${{ needs.linux.outputs.tar }}
 
+      - name: Install the NSH CLI
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # Never echoed: the key signs what every installed app accepts.
+      - name: Write the update key
+        env:
+          KEY: ${{ secrets.NSH_UPDATE_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "The NSH_UPDATE_KEY secret is missing" >&2
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/update.secret"
+
+      # The newest published release other than this one. Its archives make
+      # the patches; the first release has none, so a failure here is fine.
+      - name: Previous release
+        id: previous
+        run: |
+          previous="$(gh release list --exclude-drafts --exclude-pre-releases --limit 20 \
+            --json tagName --jq "[.[].tagName | select(. != \"$TAG\")][0] // empty")"
+          echo "tag=$previous" >> "$GITHUB_OUTPUT"
+          mkdir previous
+          if [ -n "$previous" ]; then
+            gh release download "$previous" -D previous \
+              -p 'Gitublo-[0-9]*-macos-aarch64.tar.gz' \
+              -p 'Gitublo-[0-9]*-linux-x86_64.tar.gz' || true
+          fi
+          ls -l previous
+
+      - name: Release notes
+        env:
+          PREVIOUS: ${{ steps.previous.outputs.tag }}
+        run: |
+          if [ -n "$PREVIOUS" ]; then
+            gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" \
+              -f previous_tag_name="$PREVIOUS" --jq .body > CHANGES.md
+          else
+            gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" --jq .body > CHANGES.md
+          fi
+          cat CHANGES.md
+
+      - name: Update manifest
+        env:
+          MAC: ${{ needs.macos.outputs.update }}
+          LINUX: ${{ needs.linux.outputs.update }}
+        run: |
+          # The manifest's version comes from nsh.json, which stays at 0.1.0.
+          mkdir entry
+          jq --arg version "${TAG#v}" '.version = $version' nsh.json > entry/nsh.json
+          shopt -s nullglob
+          previous=()
+          for archive in previous/*; do
+            previous+=(--previous "$archive")
+          done
+          mkdir manifest
+          nsh update-manifest "$MAC" "$LINUX" "${previous[@]}" \
+            --notes CHANGES.md \
+            --key "$RUNNER_TEMP/update.secret" \
+            --base-url "https://github.com/$GH_REPO/releases/download/$TAG" \
+            --entry entry \
+            -o manifest
+          ls -l manifest
+
+      - name: Remove the update key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/update.secret"
+
+      # The manifest goes last: apps read it from the latest release, and
+      # it must not name files that are not there yet.
       - name: Attach the apps to the release
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.macos.outputs.tag }}
           ZIP: ${{ needs.macos.outputs.zip }}
           TAR: ${{ needs.linux.outputs.tar }}
           DEB: ${{ needs.linux.outputs.deb }}
+          MAC: ${{ needs.macos.outputs.update }}
+          LINUX: ${{ needs.linux.outputs.update }}
         run: |
           if ! gh release view "$TAG" > /dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag --generate-notes --title "$TAG"
+            gh release create "$TAG" --verify-tag --notes-file CHANGES.md --title "$TAG"
           fi
-          gh release upload "$TAG" "$ZIP" "$TAR" "$DEB" --clobber
+          shopt -s nullglob
+          extra=()
+          for file in manifest/*; do
+            case "$file" in
+              manifest/latest.json | manifest/latest.json.sig) ;;
+              *) extra+=("$file") ;;
+            esac
+          done
+          gh release upload "$TAG" "$ZIP" "$TAR" "$DEB" "$MAC" "$LINUX" CHANGES.md "${extra[@]}" --clobber
+          gh release upload "$TAG" manifest/latest.json manifest/latest.json.sig --clobber

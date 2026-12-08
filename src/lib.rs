@@ -18,6 +18,7 @@ mod project;
 mod search;
 mod sidebar;
 mod style;
+mod update;
 mod watched;
 mod widgets;
 
@@ -128,6 +129,8 @@ pub(crate) struct Ctx {
     pub opened_in_list: Rc<Cell<bool>>,
     /// Letters typed in the project list, and when the last came.
     pub typed: Rc<RefCell<(String, Option<Instant>)>>,
+    /// Newer versions of Gitublo, and the one downloaded.
+    pub updates: update::Updates,
 }
 
 /// The panes of the window, left to right.
@@ -473,6 +476,7 @@ pub fn App() -> impl IntoElement {
         .collect();
     let (indexer, commit_index) = search::start_index();
     let (jobs, jobs_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (updates, update_notices) = update::Updates::start();
     let ctx = Ctx {
         progress: signal(Progress::default()),
         projects: signal(Vec::new()),
@@ -512,6 +516,7 @@ pub fn App() -> impl IntoElement {
         project_list: element_ref(),
         opened_in_list: Rc::new(Cell::new(false)),
         typed: Rc::default(),
+        updates,
     };
     keys::menu(&ctx);
     keys::bind(&ctx);
@@ -561,6 +566,7 @@ pub fn App() -> impl IntoElement {
         });
     }
     remember_open(&ctx);
+    update::run(&ctx, update_notices);
     {
         let ctx = ctx.clone();
         set_interval(forge::REFRESH_EVERY, move || ctx.refresh_merge_requests());

@@ -36,7 +36,7 @@ pub use error::Error;
 pub use forge::{
     Api, Fixture, ForgeError, github_avatars, gitlab_avatar, merge_requests, pipeline, visibility,
 };
-pub use http::{Http, api_url};
+pub use http::{Downloads, Http, api_url, is_loopback_http};
 pub use model::*;
 pub use project::{
     ACTIVITY_DAYS, display_name, folder_name, load_project, load_project_with, local_day,

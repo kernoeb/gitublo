@@ -1,4 +1,5 @@
-//! GET requests to the GitLab and GitHub APIs, with the token of each host.
+//! GET requests to the GitLab and GitHub APIs, with the token of each host,
+//! and for the app's own updates.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,15 +30,8 @@ impl Http {
 
     #[must_use]
     pub fn with_secrets(timeout: Duration, secrets: Box<dyn Secrets>) -> Http {
-        // The system's verifier trusts what macOS or Linux trusts, such as a
-        // company's own certificate authority for a self-hosted GitLab.
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let tls = TlsConfig::builder()
-            .root_certs(RootCerts::PlatformVerifier)
-            .unversioned_rustls_crypto_provider(provider)
-            .build();
         let agent = ureq::Agent::config_builder()
-            .tls_config(tls)
+            .tls_config(tls())
             .timeout_global(Some(timeout))
             .http_status_as_error(false)
             .https_only(true)
@@ -133,6 +127,123 @@ impl Api for Http {
     }
 }
 
+/// The system's verifier trusts what macOS or Linux trusts, such as a
+/// company's own certificate authority for a self-hosted GitLab.
+fn tls() -> TlsConfig {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    TlsConfig::builder()
+        .root_certs(RootCerts::PlatformVerifier)
+        .unversioned_rustls_crypto_provider(provider)
+        .build()
+}
+
+/// GET requests for the app's own updates: the manifest, its signature and
+/// the archive. HTTPS only, except plain HTTP to this machine for local tests.
+pub struct Downloads {
+    agent: ureq::Agent,
+    loopback: ureq::Agent,
+}
+
+impl Default for Downloads {
+    fn default() -> Downloads {
+        Downloads::new()
+    }
+}
+
+impl Downloads {
+    #[must_use]
+    pub fn new() -> Downloads {
+        let config = |https_only: bool| {
+            ureq::Agent::config_builder()
+                .tls_config(tls())
+                .timeout_connect(Some(Duration::from_secs(15)))
+                .timeout_recv_response(Some(Duration::from_secs(30)))
+                // A stalled body fails; a slow one has a quarter of an hour.
+                .timeout_per_read(Some(Duration::from_secs(60)))
+                .timeout_recv_body(Some(Duration::from_mins(15)))
+                .http_status_as_error(false)
+                .https_only(https_only)
+                .user_agent("gitublo")
+        };
+        Downloads {
+            agent: config(true).build().new_agent(),
+            // A local test server has no reason to redirect anywhere.
+            loopback: config(false).max_redirects(0).build().new_agent(),
+        }
+    }
+
+    /// Reads `url` whole, up to `limit` bytes.
+    ///
+    /// # Errors
+    /// A URL that is neither HTTPS nor loopback HTTP, a network failure, a
+    /// status other than 2xx, or a body over `limit`.
+    pub fn get(&self, url: &str, limit: u64) -> Result<Vec<u8>, String> {
+        let mut response = self.call(url)?;
+        response
+            .body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_vec()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Streams `url` to `sink` piece by piece, with the size the server gives.
+    ///
+    /// # Errors
+    /// As [`Downloads::get`], and whatever `sink` returns.
+    pub fn stream(
+        &self,
+        url: &str,
+        mut sink: impl FnMut(&[u8], Option<u64>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        use std::io::Read as _;
+        let mut response = self.call(url)?;
+        let total = response.body().content_length();
+        let mut reader = response.body_mut().as_reader();
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buffer).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Ok(());
+            }
+            sink(&buffer[..n], total)?;
+        }
+    }
+
+    fn call(&self, url: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
+        let agent = if url.starts_with("https://") {
+            &self.agent
+        } else if is_loopback_http(url) {
+            &self.loopback
+        } else {
+            return Err(format!("{url} is not HTTPS"));
+        };
+        // Byte counts and hashes are of the file as served: no compression.
+        let response = agent
+            .get(url)
+            .header("Accept-Encoding", "identity")
+            .call()
+            .map_err(|e| e.to_string())?;
+        let status = response.status().as_u16();
+        if (200..300).contains(&status) {
+            Ok(response)
+        } else {
+            Err(format!("HTTP {status} for {url}"))
+        }
+    }
+}
+
+/// Plain HTTP to this machine: `127.0.0.1`, `localhost` or `[::1]`.
+#[must_use]
+pub fn is_loopback_http(url: &str) -> bool {
+    ["http://127.0.0.1", "http://localhost", "http://[::1]"]
+        .iter()
+        .any(|prefix| {
+            url.strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
+        })
+}
+
 /// The URL of `endpoint` on the API of `host`. None for a host name that
 /// could change the URL, or a kind without an API.
 #[must_use]
@@ -196,6 +307,24 @@ mod tests {
                 "{host}"
             );
         }
+    }
+
+    #[test]
+    fn loopback_is_only_this_machine() {
+        assert!(is_loopback_http("http://127.0.0.1:8123/latest.json"));
+        assert!(is_loopback_http("http://localhost/latest.json"));
+        assert!(is_loopback_http("http://[::1]:80/x"));
+        assert!(!is_loopback_http("http://localhost.example.com/x"));
+        assert!(!is_loopback_http("http://127.0.0.1.example.com/x"));
+        assert!(!is_loopback_http("https://127.0.0.1/x"));
+        assert!(!is_loopback_http("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn downloads_refuse_plain_http_elsewhere() {
+        let downloads = Downloads::new();
+        assert!(downloads.get("http://example.com/latest.json", 10).is_err());
+        assert!(downloads.get("file:///etc/passwd", 10).is_err());
     }
 
     struct NoSecrets;

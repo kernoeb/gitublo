@@ -1,6 +1,6 @@
 # Gitublo
 
-A read-only Git dashboard for macOS and Linux. Rust 2024, Rust 1.91+, NSH 0.8.1. Licence: MIT OR Apache-2.0. User docs: [docs/USAGE.md](docs/USAGE.md).
+A read-only Git dashboard for macOS and Linux. Rust 2024, Rust 1.97+, NSH 0.8.1. Licence: MIT OR Apache-2.0. User docs: [docs/USAGE.md](docs/USAGE.md).
 
 ## Layout
 
@@ -10,13 +10,14 @@ Cargo workspace with 2 crates: the app (`.`, package `nsh-app-gitublo`) and `cor
 - `git.rs`: runs read-only `git` commands. `gitx.rs`: reads refs, commits and config in-process with gix.
 - `status.rs`, `commits.rs`, `diff.rs`, `bigfile.rs`: worktree state, history, diffs, files over 5 MB.
 - `discover.rs`, `project.rs`, `recent.rs`, `remote.rs`, `watch.rs`: finding repositories, one project, recent folders, remotes, file watching.
-- `forge.rs`, `http.rs`, `token.rs`: merge and pull requests, GET requests, tokens per host.
+- `forge.rs`, `http.rs`, `token.rs`: merge and pull requests, GET requests (the APIs and the app's updates), tokens per host.
 - `avatar.rs`: profile pictures on disk, resampled to the drawn size.
 - `error.rs`, `lib.rs`, `model.rs`.
 
 `src/` holds the UI.
 - `lib.rs`: the `App` root. `main.rs`: runs the app on the native backend.
 - `data.rs`: prefs, roots, scan, watcher, project details. `forge.rs`: keeps merge requests fresh on its own thread.
+- `update.rs`: the app's own updates, with `nsh-updater`: check, download, install on restart or quit.
 - `sidebar.rs`, `project.rs`, `mr_panel.rs`, `merge_requests.rs`, `issue.rs`: main views.
 - `palette.rs`, `search.rs`: the ⌘K palette and what it searches. `keys.rs`, `nav.rs`: shortcuts and pane navigation.
 - `add_sheet.rs`, `adding.rs`, `folders.rs`, `watched.rs`, `first_run.rs`: adding and listing folders.
@@ -51,6 +52,33 @@ nsh package --target macos    # or linux
 - Linux needs the development files of GTK 4.14+, Pango and WebKitGTK 6.0 (`libgtk-4-dev libpango1.0-dev libwebkitgtk-6.0-dev` on Ubuntu 24.04). `--format deb` also writes a Debian package.
 - CI: `.github/workflows/build.yml` checks and packages on every push and pull request (macOS arm64 on `macos-26`, Linux x86_64 on `ubuntu-24.04`). A `v*` tag or a published release attaches `Gitublo-<tag>-macos-arm64.zip`, `Gitublo-<tag>-linux-x86_64.tar.gz` and `gitublo-<tag>-amd64.deb`, with the version from the tag. CI builds are signed ad hoc: users remove the quarantine flag (`xattr -dr com.apple.quarantine`). Cut a release only when the user asks: `git tag v0.1.0 && git push origin v0.1.0`.
 - Actions are pinned to the full commit SHA of their latest release, with the version in a comment.
+- `nsh package` builds with `CARGO_TARGET_DIR=target` by default and honours a preset one. CI sets `target-package`, so rust-cache can cache the root workspace (`target`) and the runner workspace (`.nsh/rust`) apart. Each is cleaned against its own crate list, and a shared folder would lose crates.
+
+## Releases and updates
+
+The app updates itself from GitHub Releases (`"updater"` in `nsh.json`, code in `src/update.rs`). It reads `releases/latest/download/latest.json`, checks its signature with `updater.publicKey`, and only offers a newer version.
+
+To release, bump nothing by hand: `version` in `nsh.json` stays `0.1.0`. Tag and push, only when the user asks: `git tag v0.2.0 && git push origin v0.2.0`. CI packages with `--app-version` from the tag, which sets both the app's version and its archive names. The `publish` job then:
+- downloads the previous release's update archives, for patches (`--previous`)
+- writes `CHANGES.md` with GitHub's generated notes
+- runs `nsh update-manifest`, signed with the `NSH_UPDATE_KEY` secret
+- attaches the zip, tar.gz, deb, update archives, patches and `CHANGES.md`, then `latest.json` and `latest.json.sig` last.
+
+The signing key:
+- the secret key is `~/.config/gitublo-release/update.secret` on the maintainer's Mac, and the `NSH_UPDATE_KEY` Actions secret holds the same file's contents. Never print it, log it or copy it into the repository.
+- the public key is `updater.publicKey` in `nsh.json` (`~/.config/gitublo-release/update.pub`).
+- if the secret key is lost, installed apps refuse every new manifest and never update again. Users must then download a new build by hand. Keep a backup.
+
+Updates never run in a debug build, without a packaged `nsh-updater.json` (`cargo run`), or with `GITUBLO_ROOTS` or `GITUBLO_FORGE_FIXTURE` set.
+
+To test an update locally, without publishing anything:
+1. `nsh package --target macos --app-version 0.1.0 -o /tmp/upd/old`, and the same with `0.1.1` into `/tmp/upd/new`.
+2. `nsh update-manifest` takes the version from `nsh.json`, not from the archive: copy it with the new version, `jq '.version = "0.1.1"' nsh.json > /tmp/upd/entry/nsh.json`.
+3. `nsh update-manifest /tmp/upd/new/Gitublo-0.1.1-macos-aarch64.tar.gz --previous /tmp/upd/old/Gitublo-0.1.0-macos-aarch64.tar.gz --notes <file> --key ~/.config/gitublo-release/update.secret --base-url http://127.0.0.1:8799 --entry /tmp/upd/entry -o /tmp/upd/feed`, then copy the new archive into `/tmp/upd/feed`.
+4. Serve it: `python3 -m http.server 8799 --bind 127.0.0.1 -d /tmp/upd/feed`.
+5. Copy the 0.1.0 app to a folder of its own with `ditto` (never over `/Applications/Gitublo.app`). Run its executable with `HOME=<test home>` (`tools/test-home.sh`) and `GITUBLO_UPDATE_URL=http://127.0.0.1:8799/latest.json`. The variable only takes a loopback HTTP URL, and the manifest must still be signed with the release key.
+
+**Restart to update** restarts through `open -n <app>`, which does not pass your test `HOME`: the new version would read your real config and cache. Start the test app from a parent that does not reap it (a `perl` that forks, execs the app and sleeps): the restart helper (`/bin/sh -c … /usr/bin/open -n <app>`) then waits up to 10 seconds on the exited app. Stop the helper by its pid in that time, then start the new executable yourself with the test `HOME`. A kill (`SIGTERM`) does not install a downloaded update; a normal quit does.
 
 ## Read-only rules
 
@@ -69,13 +97,14 @@ Gitublo never writes to a repository or a server.
 - `GITUBLO_FORGE_FIXTURE=<dir>`: reads `<dir>/<host>/<endpoint>.json` in place of the APIs, for example `gitlab.example.com/projects/acme/shop/merge_requests.json`.
 - `GITUBLO_TIMING=1`: logs the time of each search and the size of the index.
 - `GITUBLO_PALETTE_COMMITS=<n>`: commits indexed per project in the palette (default 200).
+- `GITUBLO_UPDATE_URL=http://127.0.0.1:<port>/latest.json`: checks this manifest for updates instead of GitHub, to test a packaged app. Loopback HTTP only.
 
 ## Conventions
 
 - Comments: simple English, explain why not what, 3 lines at most above a line of code. Match the density of the file.
 - UI text: British spelling, sentence case.
 - Clippy is strict (see above). No `unwrap` or `expect` outside tests, no `println!`.
-- No network call except GET.
+- No network call except GET. The update check and download are GETs too.
 
 ## NSH notes
 

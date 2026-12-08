@@ -9,7 +9,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-blue" alt="Licence: MIT or Apache 2.0">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="Platform: macOS and Linux">
-  <img src="https://img.shields.io/badge/Rust-1.91%2B-orange?logo=rust" alt="Rust 1.91 or later">
+  <img src="https://img.shields.io/badge/Rust-1.97%2B-orange?logo=rust" alt="Rust 1.97 or later">
   <img src="https://img.shields.io/badge/built%20with-NSH-6f42c1" alt="Built with NSH">
 </p>
 
@@ -21,6 +21,7 @@ Gitublo shows the state of all your projects in one window: what changed, on whi
 
 - **Read-only by design.** Gitublo never fetches, commits or stages. It does not even refresh the index.
 - **One window.** Project list, branches, history, files and a diff that highlights changes down to the character.
+- **Made for worktrees.** Every worktree of a project, with its own changes, merge request and pipeline. Worktrees whose branch is already merged are marked, so you know which ones to remove. Handy when coding agents work on several branches at once.
 - **Always current.** It watches your repositories and updates when a file changes, even in the background.
 - **Merge requests and pipelines** from GitLab and GitHub, next to each branch.
 - **Find anything with ⌘K.** Projects, branches, merge requests, commits and actions, with typos forgiven.
@@ -60,9 +61,11 @@ The Mac app is not notarised (no paid Apple developer account), so macOS blocks 
 xattr -dr com.apple.quarantine /Applications/Gitublo.app
 ```
 
+The app updates itself from these releases: see [Updates](docs/USAGE.md#updates). The `.deb` does not: install the new `.deb` to update it.
+
 ### Build from source
 
-You need Rust 1.91 or later and the [NSH](https://nsh.dev) command line tool. On Linux, you also need the development files of GTK 4.14 or later, Pango and WebKitGTK 6.0.
+You need Rust 1.97 or later and the [NSH](https://nsh.dev) command line tool. On Linux, you also need the development files of GTK 4.14 or later, Pango and WebKitGTK 6.0.
 
 ```sh
 cargo run --release           # run from source

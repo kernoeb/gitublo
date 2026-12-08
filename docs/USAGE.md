@@ -111,7 +111,8 @@ Gitublo keeps its settings in `~/.config/gitublo/config.json` (or `$XDG_CONFIG_H
   "hidden": [],
   "issue_url": "https://issues.example.com/browse/{key}",
   "gravatar": false,
-  "github_by_email": false
+  "github_by_email": false,
+  "updates": true
 }
 ```
 
@@ -128,11 +129,24 @@ Gitublo keeps its settings in `~/.config/gitublo/config.json` (or `$XDG_CONFIG_H
 | `hidden` | Projects left out of the lists, by path. |
 | `gravatar` | Look for profile pictures on Gravatar when the project's server has none. Default: `false`. |
 | `github_by_email` | Look for everyone's profile picture on GitHub by email when the project's server has none. Default: `false`: only assistants and bots are looked up. github.com projects always do. |
+| `updates` | Check for a newer version of Gitublo at launch and every 6 hours. Default: `true`. See [Updates](#updates). |
 | `issue_url` | Where an issue key such as `SHOP-142` opens, with `{key}` where the key goes. Without it, a link that holds the key in the merge request's description opens, else a `#123` opens that issue on GitLab or GitHub. |
 
 The app also keeps your choices in this file: the list mode, folded groups and the diff options.
 
 The host lists say which API Gitublo calls for a server, GitLab or GitHub.
+
+## Updates
+
+Gitublo checks for a newer version on [GitHub Releases](https://github.com/kernoeb/gitublo/releases) after it opens, then every 6 hours. To check now, choose **Check for updates…** in the Gitublo menu or with ⌘K.
+
+When a newer version is out, the bottom of the project list says so. Gitublo downloads it in the background, then shows **Restart to update**. If you quit first, the new version opens the next time you start Gitublo. **What's new** opens the release notes.
+
+Gitublo checks that each release is signed with the project's key before it installs it.
+
+The app cannot update itself when it is installed where you cannot write, such as by the `.deb` package. It then only tells you that a newer version is out, with a link to the release.
+
+To turn the automatic checks off, set `"updates": false` in the [configuration](#configuration). **Check for updates…** still works.
 
 ## Cache
 

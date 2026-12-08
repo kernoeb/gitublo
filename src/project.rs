@@ -1118,7 +1118,8 @@ fn branch_row(s: Screen, r: &BranchRow) -> View {
         move || s.current.with(|c| c.as_ref().is_some_and(|c| c.key == key))
     };
     let hovered = signal(false);
-    let title_color = if r.merged { DIM } else { FG3 };
+    // A branch with no worktree here (only on the server) matters less: grey, like merged.
+    let title_color = if r.merged || !r.is_worktree { DIM } else { FG3 };
     let on = selected.clone();
     let on2 = selected.clone();
     let folder = r.folder.clone();

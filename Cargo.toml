@@ -6,7 +6,7 @@ publish = false
 license = "MIT OR Apache-2.0"
 description = "A read-only Git dashboard for macOS and Linux"
 repository = "https://github.com/kernoeb/gitublo"
-rust-version = "1.91"
+rust-version = "1.97"
 
 [workspace]
 members = [".", "core"]
@@ -15,6 +15,7 @@ members = [".", "core"]
 nsh-core = "0.8.1"
 nsh-icon = "0.2.4"
 nsh-icon-lucide = "0.2.4"
+nsh-updater = "0.8.1"
 # DiffView needs the editor, and highlighting colours its code.
 nsh-base = { version = "0.8.1", default-features = false, features = ["editor", "highlight"] }
 env_logger = "0.11"

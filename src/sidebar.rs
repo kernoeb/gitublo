@@ -12,9 +12,10 @@ use crate::data::{Prefs, default_category};
 use crate::icons;
 use crate::nav::Move;
 use crate::style::{
-    CHROME, DIM, FAINT, FG, FG3, FIELD, GREEN, GREY, c, changed, hairline, plural, selection,
-    white_a,
+    ACCENT, CHROME, DIM, FAINT, FG, FG3, FIELD, GREEN, GREY, LINK, c, changed, hairline, plural,
+    selection, white_a,
 };
+use crate::update::State;
 use crate::widgets::SelectableRow;
 use crate::widgets::{key_cap, label, tile};
 use crate::{Ctx, Pane};
@@ -387,9 +388,23 @@ fn row(ctx: &Ctx, p: &Project, hint: Option<String>) -> View {
 
 fn footer(ctx: &Ctx) -> View {
     let (progress, projects) = (ctx.progress, ctx.projects);
+    let update = ctx.updates.state;
     let settings = ctx.clone();
     let status = move || {
         let p = progress.get();
+        match update.get() {
+            State::Downloading { version, percent } => {
+                return match percent {
+                    Some(n) => format!("Downloading version {version} · {n}%"),
+                    None => format!("Downloading version {version}…"),
+                };
+            }
+            State::Available { version, .. } | State::Ready { version, .. } => {
+                return format!("Version {version} available");
+            }
+            State::Restarting => return "Restarting…".to_owned(),
+            State::None => {}
+        }
         if !p.loaded {
             "Loading projects…".to_owned()
         } else if !p.done {
@@ -401,24 +416,28 @@ fn footer(ctx: &Ctx) -> View {
             )
         }
     };
-    view()
+    let dot = move || {
+        if update.with(|u| *u != State::None) {
+            c(ACCENT)
+        } else if progress.get().done {
+            c(GREEN)
+        } else {
+            c(DIM)
+        }
+    };
+    let line = view()
         .h(px(38.0))
         .flex_none()
         .flex_row()
         .items_center()
         .gap(px(8.0))
         .px(px(16.0))
-        .border_t_1()
-        .border_color(hairline())
-        .child(
-            view()
-                .size(px(7.0))
-                .rounded(px(4.0))
-                .bg(move || c(if progress.get().done { GREEN } else { DIM })),
-        )
+        .child(view().size(px(7.0)).rounded(px(4.0)).bg(dot))
         .child(
             text(status)
                 .flex_1()
+                .truncate()
+                .min_w(px(0.0))
                 .text_size(px(12.0))
                 .text_color(c(DIM))
                 .test_id("status"),
@@ -436,10 +455,65 @@ fn footer(ctx: &Ctx) -> View {
                 .test_id("settings")
                 .on_press(move || settings_menu(&settings))
                 .child(icons::gear(14.0, c(DIM))),
-        )
+        );
+    view()
+        .flex_none()
+        .border_t_1()
+        .border_color(hairline())
+        .child(line)
+        .child(update_actions(ctx))
 }
 
-/// The settings: the folders to search, and the config file for the rest.
+/// Under the footer's line, when a newer version is out: the button that
+/// installs it once downloaded, and its release notes.
+fn update_actions(ctx: &Ctx) -> AnyElement {
+    let update = ctx.updates.state;
+    let updates = ctx.updates.clone();
+    dynamic(move || {
+        let (page, ready) = match update.get() {
+            State::Available { page, .. } => (page, false),
+            State::Ready { page, .. } => (page, true),
+            _ => return None,
+        };
+        let restart = updates.clone();
+        Some(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                // Under the text, past the dot.
+                .pl(px(31.0))
+                .pr(px(16.0))
+                .pb(px(10.0))
+                .mt(px(-6.0))
+                .child(ready.then(|| {
+                    view()
+                        .h(px(24.0))
+                        .px(px(9.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(white_a(0.10))
+                        .bg(white_a(0.07))
+                        .cursor(Cursor::Pointer)
+                        .hover(|s| s.bg(white_a(0.12)))
+                        .role(AccessibilityRole::Button)
+                        .test_id("restart-to-update")
+                        .on_press(move || restart.restart())
+                        .child(label("Restart to update", 12.0, FG).font_weight(FontWeight::MEDIUM))
+                }))
+                .child(
+                    label("What's new", 12.0, LINK)
+                        .cursor(Cursor::Pointer)
+                        .role(AccessibilityRole::Link)
+                        .test_id("whats-new")
+                        .on_press(move || crate::merge_requests::open_in_browser(page.clone())),
+                ),
+        )
+    })
+}
+
 fn settings_menu(ctx: &Ctx) {
     let sheets = ctx.sheets;
     let help = ctx.help;

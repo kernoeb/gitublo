@@ -6,7 +6,7 @@ publish = false
 license = "MIT OR Apache-2.0"
 description = "Read-only Git data for Gitublo: projects, worktrees, commits, diffs"
 repository = "https://github.com/kernoeb/gitublo"
-rust-version = "1.91"
+rust-version = "1.97"
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }

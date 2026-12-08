@@ -870,6 +870,10 @@ impl DiffPrefs {
 
 /// The config file, `~/.config/gitublo/config.json`: where to search, and the
 /// user's own grouping of projects. Projects are named by `Project::id`.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one key of the config file"
+)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -902,6 +906,8 @@ pub struct Prefs {
     /// Profile pictures the project's server does not have are looked up on
     /// GitHub by email. github.com projects always do.
     pub github_by_email: bool,
+    /// Checks for a newer version of Gitublo at launch and every 6 hours.
+    pub updates: bool,
 }
 
 impl Default for Prefs {
@@ -922,6 +928,7 @@ impl Default for Prefs {
             issue_url: None,
             gravatar: false,
             github_by_email: false,
+            updates: true,
         }
     }
 }

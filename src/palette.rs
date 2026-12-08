@@ -345,6 +345,7 @@ fn run(ctx: &Ctx, action: &Action) {
         Action::ChangeFolders => ctx.sheets.open(crate::add_sheet::Sheet::Watched),
         Action::ShowAll(all) => crate::sidebar::set_show_all(ctx, *all),
         Action::Shortcuts => ctx.help.set(true),
+        Action::CheckForUpdates => ctx.updates.check(ctx, true),
         Action::SplitOrUnified => {
             ctx.edit_prefs(|p| p.diff.side_by_side = !p.diff.side_by_side);
         }

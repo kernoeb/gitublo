@@ -60,6 +60,7 @@ pub enum Action {
     /// 0 lines, 1 words, 2 characters.
     Highlight(usize),
     MergeRequestPanel,
+    CheckForUpdates,
 }
 
 /// What a result opens.
@@ -329,6 +330,7 @@ fn actions(project_open: bool) -> Vec<Entry> {
         Action::ShowAll(true),
     ));
     list.push(("Keyboard shortcuts", Some("mod+/"), Action::Shortcuts));
+    list.push(("Check for updates…", None, Action::CheckForUpdates));
     if project_open {
         list.extend([
             (
