@@ -93,6 +93,10 @@ jobs:
         env:
           UPDATE: ${{ steps.version.outputs.update }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/target-package
+          # Full link-time optimisation only for releases: it is most of the packaging time,
+          # and an ordinary push only needs to prove the app packages.
+          CARGO_PROFILE_RUNNER_LTO: ${{ (github.ref_type == 'tag' || github.event_name == 'release') && 'fat' || 'off' }}
+          CARGO_PROFILE_RUNNER_CODEGEN_UNITS: ${{ (github.ref_type == 'tag' || github.event_name == 'release') && '1' || '16' }}
         run: |
           nsh package --target macos --app-version "$VERSION"
           mv ".nsh/out/$UPDATE" .
@@ -193,6 +197,10 @@ jobs:
           DEB: ${{ steps.version.outputs.deb }}
           UPDATE: ${{ steps.version.outputs.update }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/target-package
+          # Full link-time optimisation only for releases: it is most of the packaging time,
+          # and an ordinary push only needs to prove the app packages.
+          CARGO_PROFILE_RUNNER_LTO: ${{ (github.ref_type == 'tag' || github.event_name == 'release') && 'fat' || 'off' }}
+          CARGO_PROFILE_RUNNER_CODEGEN_UNITS: ${{ (github.ref_type == 'tag' || github.event_name == 'release') && '1' || '16' }}
         run: |
           nsh package --target linux --format deb --app-version "$VERSION"
           mv .nsh/out/*.deb "$DEB"
