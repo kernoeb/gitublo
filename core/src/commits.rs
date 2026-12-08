@@ -106,7 +106,74 @@ pub fn co_author_entries(body: &str) -> Vec<(String, String)> {
 pub fn commits(path: &Path, branch: Option<&str>, limit: usize) -> Result<Vec<Commit>, Error> {
     let mut list = crate::gitx::log(path, branch, limit)?;
     unify_names(&mut list);
+    if list
+        .iter()
+        .any(|c| c.authors.iter().any(|a| !a.trim().contains(' ')))
+    {
+        full_names(&mut list, &repo_names(path));
+    }
     Ok(list)
+}
+
+/// How far back the main history is read for people's full names.
+const NAME_DEPTH: usize = 2000;
+
+/// Full names by email, from the repository's main history. A branch where
+/// someone only committed from a web editor ("annlee") then still shows "Ann Lee".
+/// Cached per repository and HEAD, so it is read once per new commit.
+fn repo_names(path: &Path) -> std::sync::Arc<std::collections::HashMap<String, String>> {
+    type Cache = std::collections::HashMap<
+        std::path::PathBuf,
+        (
+            String,
+            std::sync::Arc<std::collections::HashMap<String, String>>,
+        ),
+    >;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
+    let head = crate::gitx::log(path, None, 1)
+        .ok()
+        .and_then(|l| l.into_iter().next())
+        .map(|c| c.sha)
+        .unwrap_or_default();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Ok(cache) = cache.lock()
+        && let Some((seen, names)) = cache.get(path)
+        && *seen == head
+    {
+        return names.clone();
+    }
+    let Ok(mut history) = crate::gitx::log(path, None, NAME_DEPTH) else {
+        return std::sync::Arc::default();
+    };
+    unify_names(&mut history);
+    let mut names = std::collections::HashMap::new();
+    for c in &history {
+        for (name, email) in c.authors.iter().zip(&c.emails) {
+            if name.trim().contains(' ') {
+                names
+                    .entry(email.to_lowercase())
+                    .or_insert_with(|| name.clone());
+            }
+        }
+    }
+    let names = std::sync::Arc::new(names);
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(path.to_path_buf(), (head, names.clone()));
+    }
+    names
+}
+
+/// Replaces a login-style name (no space) with the full name known for its email.
+pub fn full_names(list: &mut [Commit], known: &std::collections::HashMap<String, String>) {
+    for c in list.iter_mut() {
+        for (name, email) in c.authors.iter_mut().zip(&c.emails) {
+            if !name.trim().contains(' ')
+                && let Some(full) = known.get(&email.to_lowercase())
+            {
+                name.clone_from(full);
+            }
+        }
+    }
 }
 
 /// Gives each email one name: a person who committed as "Ann Lee" and as
@@ -164,6 +231,19 @@ mod tests {
             body: String::new(),
             is_merge: false,
         }
+    }
+
+    #[test]
+    fn a_login_takes_the_full_name_known_elsewhere() {
+        let mut list = vec![
+            commit("annlee", "ann@example.org"),
+            commit("bo", "bo@example.org"),
+        ];
+        let known =
+            std::collections::HashMap::from([("ann@example.org".to_owned(), "Ann Lee".to_owned())]);
+        full_names(&mut list, &known);
+        let names: Vec<&str> = list.iter().map(|c| c.authors[0].as_str()).collect();
+        assert_eq!(names, ["Ann Lee", "bo"]);
     }
 
     #[test]
