@@ -48,7 +48,9 @@ nsh package --target macos    # or linux
 
 - Without `--sign`, the macOS app is ad hoc signed: its identity is the code hash, so macOS asks again for folder access after every build. Sign with an Apple Development identity: `nsh package --target macos --sign "Apple Development: <name> (<team id>)"`. List yours with `security find-identity -v -p codesigning`. The signed app's designated requirement is its bundle id plus the certificate, which stays the same across builds (`codesign -d -r- <app>`).
 - `nsh package` builds its runner in a workspace of its own (`.nsh/rust`), so the root `[profile.release]` never reaches it. `.cargo/config.toml` holds the `runner` profile (`opt-level = "s"`, `strip = true`), and cargo reads it there.
-- Linux needs GTK 4.14+ and its development files.
+- Linux needs the development files of GTK 4.14+, Pango and WebKitGTK 6.0 (`libgtk-4-dev libpango1.0-dev libwebkitgtk-6.0-dev` on Ubuntu 24.04). `--format deb` also writes a Debian package.
+- CI: `.github/workflows/build.yml` checks and packages on every push and pull request (macOS arm64 on `macos-26`, Linux x86_64 on `ubuntu-24.04`). A `v*` tag or a published release attaches `Gitublo-<tag>-macos-arm64.zip`, `Gitublo-<tag>-linux-x86_64.tar.gz` and `gitublo-<tag>-amd64.deb`, with the version from the tag. CI builds are signed ad hoc: users remove the quarantine flag (`xattr -dr com.apple.quarantine`). Cut a release only when the user asks: `git tag v0.1.0 && git push origin v0.1.0`.
+- Actions are pinned to the full commit SHA of their latest release, with the version in a comment.
 
 ## Read-only rules
 

@@ -52,7 +52,17 @@ These are single runs on one machine, not a lab benchmark.
 
 ## Install
 
-You need Rust 1.91 or later and the [NSH](https://nsh.dev) command line tool. On Linux, you also need GTK 4.14 or later with its development files.
+Download the latest build from [Releases](https://github.com/kernoeb/gitublo/releases): `Gitublo-<version>-macos-arm64.zip` for Apple silicon Macs, a `.deb` for Debian and Ubuntu (`sudo apt install ./gitublo-<version>-amd64.deb`), or `Gitublo-<version>-linux-x86_64.tar.gz` for other Linux distributions, which need GTK 4.14+ and WebKitGTK 6.0.
+
+The Mac app is not notarised (no paid Apple developer account), so macOS blocks it on first launch. Unzip it, move it to Applications, then remove the quarantine flag once:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Gitublo.app
+```
+
+### Build from source
+
+You need Rust 1.91 or later and the [NSH](https://nsh.dev) command line tool. On Linux, you also need the development files of GTK 4.14 or later, Pango and WebKitGTK 6.0.
 
 ```sh
 cargo run --release           # run from source

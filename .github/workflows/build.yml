@@ -1,0 +1,202 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A tag push and a release for the same tag can both start a run. Run them one after the other.
+concurrency:
+  group: build-${{ github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  NSH_VERSION: v0.8.1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      zip: ${{ steps.version.outputs.zip }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set version from tag
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          SHA: ${{ github.sha }}
+        run: |
+          tag=""
+          case "$EVENT_NAME" in
+            release) tag="$RELEASE_TAG" ;;
+            push) [ "$REF_TYPE" = tag ] && tag="$REF_NAME" ;;
+          esac
+          if [ -n "$tag" ]; then
+            echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+            zip="Gitublo-$tag-macos-arm64.zip"
+          else
+            echo "VERSION=0.0.0-${SHA:0:7}" >> "$GITHUB_ENV"
+            zip="Gitublo-${SHA:0:7}-macos-arm64.zip"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install the NSH CLI
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      # No paid Apple account: the app is signed ad hoc, so macOS quarantines a download.
+      - name: Package
+        run: nsh package --target macos --app-version "$VERSION"
+
+      # ditto keeps the bundle's signature and attributes, which a plain zip loses.
+      - name: Zip the app
+        env:
+          ZIP: ${{ steps.version.outputs.zip }}
+        run: ditto -c -k --keepParent .nsh/out/Gitublo.app "$ZIP"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.version.outputs.zip }}
+          path: ${{ steps.version.outputs.zip }}
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      tar: ${{ steps.version.outputs.tar }}
+      deb: ${{ steps.version.outputs.deb }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set version from tag
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          SHA: ${{ github.sha }}
+        run: |
+          tag=""
+          case "$EVENT_NAME" in
+            release) tag="$RELEASE_TAG" ;;
+            push) [ "$REF_TYPE" = tag ] && tag="$REF_NAME" ;;
+          esac
+          if [ -n "$tag" ]; then
+            echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+            tar="Gitublo-$tag-linux-x86_64.tar.gz"
+            deb="gitublo-$tag-amd64.deb"
+          else
+            echo "VERSION=0.0.0-${SHA:0:7}" >> "$GITHUB_ENV"
+            tar="Gitublo-${SHA:0:7}-linux-x86_64.tar.gz"
+            deb="gitublo-${SHA:0:7}-amd64.deb"
+          fi
+          echo "tar=$tar" >> "$GITHUB_OUTPUT"
+          echo "deb=$deb" >> "$GITHUB_OUTPUT"
+
+      # Ubuntu 24.04 ships GTK 4.14, the oldest NSH supports, and an old enough glibc
+      # for current desktops. NSH builds against GTK 4, Pango and WebKitGTK 6.0.
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libpango1.0-dev libwebkitgtk-6.0-dev pkg-config
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install the NSH CLI
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      # Writes .nsh/out/Gitublo.tar.gz and a .deb that pulls GTK 4 and WebKitGTK with it.
+      - name: Package
+        env:
+          TAR: ${{ steps.version.outputs.tar }}
+          DEB: ${{ steps.version.outputs.deb }}
+        run: |
+          nsh package --target linux --format deb --app-version "$VERSION"
+          mv .nsh/out/Gitublo.tar.gz "$TAR"
+          mv .nsh/out/*.deb "$DEB"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.version.outputs.tar }}
+          path: |
+            ${{ steps.version.outputs.tar }}
+            ${{ steps.version.outputs.deb }}
+          if-no-files-found: error
+
+  publish:
+    needs: [macos, linux]
+    if: needs.macos.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.macos.outputs.zip }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.linux.outputs.tar }}
+
+      - name: Attach the apps to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.macos.outputs.tag }}
+          ZIP: ${{ needs.macos.outputs.zip }}
+          TAR: ${{ needs.linux.outputs.tar }}
+          DEB: ${{ needs.linux.outputs.deb }}
+        run: |
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --generate-notes --title "$TAG"
+          fi
+          gh release upload "$TAG" "$ZIP" "$TAR" "$DEB" --clobber
