@@ -174,7 +174,7 @@ On Linux, use Ctrl where macOS uses ⌘. Press ⌘/ in the app to see this list.
 | ⇧⌘F | Show the worktree's folder in Finder |
 | ⌘I | Open the issue |
 | ⌘O | Open the merge request, or the project, in the browser |
-| ⌥⌘D | Diff options |
+| ⌘D | Diff options |
 | ⇧⌘D | Unified or side by side diff |
 
 The window has 5 panes, left to right: the projects, the branches, the history, the files and the diff. Gitublo works from the keyboard, as Finder's column view does. The pane the keyboard is in shows its selected row in blue, the others in grey.

@@ -1955,7 +1955,7 @@ fn diff_column(ctx: &Ctx, s: Screen) -> View {
                 .text_size(px(12.0))
                 .text_color(c(DIM)),
         )
-        .child(crate::widgets::small_key("alt+mod+d"));
+        .child(crate::widgets::small_key("mod+d"));
     view()
         .flex_1()
         .min_w(px(0.0))
@@ -2315,7 +2315,7 @@ fn bind_keys(ctx: &Ctx, s: Screen) {
             }
         });
     }
-    on_key("alt+mod+d", move |_| s.menu.update(|m| *m = !*m));
+    on_key("mod+d", move |_| s.menu.update(|m| *m = !*m));
     {
         let ctx = ctx.clone();
         on_key("shift+mod+d", move |_| {

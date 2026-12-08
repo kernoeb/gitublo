@@ -58,7 +58,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("n|]", "Next change"),
             ("shift+n|[", "Previous change"),
-            ("alt+mod+d", "Diff options"),
+            ("mod+d", "Diff options"),
             ("shift+mod+d", "Unified or side by side"),
         ],
     ),
