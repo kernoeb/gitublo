@@ -9,7 +9,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-blue" alt="Licence: MIT or Apache 2.0">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="Platform: macOS and Linux">
-  <img src="https://img.shields.io/badge/Rust-1.88%2B-orange?logo=rust" alt="Rust 1.88 or later">
+  <img src="https://img.shields.io/badge/Rust-1.91%2B-orange?logo=rust" alt="Rust 1.91 or later">
   <img src="https://img.shields.io/badge/built%20with-NSH-6f42c1" alt="Built with NSH">
 </p>
 
@@ -159,7 +159,7 @@ A test checks that loading a project leaves every file under `.git` unchanged.
 
 ## Build and run
 
-You need Rust 1.88 or later.
+You need Rust 1.91 or later.
 
 ```sh
 cargo run --release
@@ -246,6 +246,6 @@ Gitublo is licensed under either of:
 
 at your option.
 
-The icons come from [Lucide](https://lucide.dev), drawn by [nsh-icon](https://github.com/huacnlee/nsh-icon). Lucide is under the [ISC licence](https://github.com/lucide-icons/lucide/blob/main/LICENSE), copyright (c) Lucide Icons and Contributors. Some Lucide icons come from [Feather](https://feathericons.com), under the MIT licence, copyright (c) 2013-present Cole Bemis. The GitLab and GitHub marks are drawn after Feather's.
+The icons come from [Lucide](https://lucide.dev), drawn by [nsh-icon](https://github.com/huacnlee/nsh-icon). Lucide is under the [ISC licence](https://github.com/lucide-icons/lucide/blob/main/LICENSE), copyright (c) Lucide Icons and Contributors. Some Lucide icons come from [Feather](https://feathericons.com), under the MIT licence, copyright (c) 2013-present Cole Bemis. The GitLab and GitHub marks are drawn after Feather's. GitLab and GitHub are trademarks of their owners; their names and marks only say which server a project uses. Gitublo is not affiliated with or endorsed by GitLab or GitHub.
 
 Source code: [github.com/kernoeb/gitublo](https://github.com/kernoeb/gitublo).

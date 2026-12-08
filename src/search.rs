@@ -733,12 +733,7 @@ mod tests {
         let mut entries = vec![
             entry(Group::Projects, "order-service", "~/code/order-service", 5),
             entry(Group::Projects, "gitublo", "~/code/gitublo", 9),
-            entry(
-                Group::Projects,
-                "trimanote",
-                "~/superconductor/projects/memodou",
-                3,
-            ),
+            entry(Group::Projects, "shop-site", "~/work/clones/old-shop", 3),
             entry(Group::Branches, "feat/palette", "gitublo", 9),
         ];
         entries.extend(actions(false));
@@ -800,10 +795,10 @@ mod tests {
 
     #[test]
     fn a_project_is_found_by_its_repository_and_its_folder() {
-        for query in ["trimanote", "memodou"] {
+        for query in ["shop-site", "old-shop"] {
             assert_eq!(
                 titles(&search(&corpus(), query, None), Group::Projects),
-                vec!["trimanote"],
+                vec!["shop-site"],
                 "{query}"
             );
         }
@@ -846,7 +841,7 @@ mod tests {
         let r = search(&corpus(), "  ", None);
         assert_eq!(
             titles(&r, Group::Projects),
-            vec!["gitublo", "order-service", "trimanote"]
+            vec!["gitublo", "order-service", "shop-site"]
         );
         assert!(r.groups.iter().all(|(g, _, _)| *g != Group::Commits));
     }

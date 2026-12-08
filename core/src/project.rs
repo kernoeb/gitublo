@@ -133,8 +133,8 @@ pub fn load_project_with(path: &Path, hosts: &Hosts) -> Result<Project, Error> {
 /// Discovers the repositories under `roots` and loads them all in parallel.
 ///
 /// The name a project shows: its repository's, the last part of the origin
-/// remote's path, else its folder's. A clone in `~/work/memodou` of
-/// `acme/trimanote` is "trimanote".
+/// remote's path, else its folder's. A clone in `~/work/old-shop` of
+/// `acme/shop` is "shop".
 #[must_use]
 pub fn display_name(path: &Path, remote: Option<&Remote>) -> String {
     let from_remote = remote
@@ -418,16 +418,13 @@ mod naming_tests {
 
     #[test]
     fn a_project_is_named_after_its_repository() {
-        let folder = Path::new("/Users/ann/superconductor/projects/memodou");
+        let folder = Path::new("/Users/ann/work/clones/old-shop");
+        assert_eq!(display_name(folder, Some(&remote("acme/shop"))), "shop");
         assert_eq!(
-            display_name(folder, Some(&remote("acme/trimanote"))),
-            "trimanote"
+            display_name(folder, Some(&remote("acme/tools/shop.git"))),
+            "shop"
         );
-        assert_eq!(
-            display_name(folder, Some(&remote("acme/tools/trimanote.git"))),
-            "trimanote"
-        );
-        assert_eq!(display_name(folder, None), "memodou");
-        assert_eq!(folder_name(folder), "memodou");
+        assert_eq!(display_name(folder, None), "old-shop");
+        assert_eq!(folder_name(folder), "old-shop");
     }
 }

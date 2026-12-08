@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
+description = "Read-only Git data for Gitublo: projects, worktrees, commits, diffs"
+repository = "https://github.com/kernoeb/gitublo"
+rust-version = "1.91"
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }

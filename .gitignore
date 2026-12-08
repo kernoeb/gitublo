@@ -1,2 +1,5 @@
 .nsh/
 target/
+.DS_Store
+*.log
+.env

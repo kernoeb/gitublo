@@ -15,7 +15,7 @@ import UniformTypeIdentifiers
 let grid: CGFloat = 1024
 let centre = grid / 2
 
-// The same dark tile and blue mark as the user's other Mac apps.
+// A dark tile and a blue mark.
 let groundTop = CGColor(red: 0.086, green: 0.098, blue: 0.133, alpha: 1)  // #161922
 let groundBottom = CGColor(red: 0.059, green: 0.067, blue: 0.082, alpha: 1)  // #0F1115
 let markTop = CGColor(red: 0.490, green: 0.812, blue: 1.000, alpha: 1)  // #7DCFFF

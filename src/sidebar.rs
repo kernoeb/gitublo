@@ -797,19 +797,15 @@ mod tests {
     fn twins_get_the_shortest_hint_that_tells_them_apart() {
         // The same repository cloned in two folders: the folder that differs.
         let ps = [
-            clone_of("/u/code/trimanote", "github.com", Some("acme/trimanote")),
-            clone_of(
-                "/u/superconductor/projects/memodou",
-                "github.com",
-                Some("acme/trimanote"),
-            ),
+            clone_of("/u/code/shop", "github.com", Some("acme/shop")),
+            clone_of("/u/work/clones/old-shop", "github.com", Some("acme/shop")),
             clone_of("/u/code/other", "github.com", Some("acme/other")),
         ];
-        assert_eq!(ps[1].name, "trimanote");
-        assert_eq!(hint(&ps, "/u/code/trimanote"), None);
+        assert_eq!(ps[1].name, "shop");
+        assert_eq!(hint(&ps, "/u/code/shop"), None);
         assert_eq!(
-            hint(&ps, "/u/superconductor/projects/memodou"),
-            Some("memodou".into())
+            hint(&ps, "/u/work/clones/old-shop"),
+            Some("old-shop".into())
         );
         assert_eq!(hint(&ps, "/u/code/other"), None);
 

@@ -15,6 +15,8 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     # xxhash-rust
     "BSL-1.0",
+    # webpki-root-certs, through ureq's system certificate check
+    "CDLA-Permissive-2.0",
 ]
 # MPL-2.0 is allowed ahead of need: no dependency uses it today.
 unused-allowed-license = "allow"
