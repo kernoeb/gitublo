@@ -87,6 +87,14 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
+      # App.test.tsx in a home folder of test repositories. HOME moves, so the
+      # toolchain paths are given apart.
+      - name: UI tests
+        run: |
+          tools/test-home.sh "$RUNNER_TEMP/gitublo-home"
+          RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+            HOME="$RUNNER_TEMP/gitublo-home" nsh test
+
       # No paid Apple account: the app is signed ad hoc, so macOS quarantines a download.
       # With "updater" in nsh.json, it also writes the archive the app updates from.
       - name: Package

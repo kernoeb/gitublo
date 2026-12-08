@@ -153,6 +153,13 @@ test("the add sheet adds a suggested folder", async () => {
 
 const background = (app: App, selector: string) => app.viewStyle(selector)?.backgroundColor;
 
+// A row's colour after a key: the pane may redraw a frame later, or once the
+// worktree status has loaded.
+const settles = async (app: App, selector: string, want: string | undefined) => {
+  await app.waitUntil(() => background(app, selector) === want, { timeout: 3000 }).catch(() => {});
+  expect(background(app, selector)).toBe(want);
+};
+
 // The selected row of the pane the keyboard is in has the accent; the
 // others keep a grey one. Left, right, Enter and Escape move between panes.
 test("the arrow keys move between the panes", async () => {
@@ -172,17 +179,17 @@ test("the arrow keys move between the panes", async () => {
   expect(focused).not.toBe(quiet);
 
   await app.keyboard.press("right");
-  expect(background(app, project)).toBe(quiet);
-  expect(background(app, "id:branch-main")).toBe(focused);
+  await settles(app, project, quiet);
+  await settles(app, "id:branch-main", focused);
 
   await app.keyboard.press("enter");
-  expect(background(app, "id:branch-main")).toBe(quiet);
-  expect(background(app, "id:item-uncommitted")).toBe(focused);
+  await settles(app, "id:branch-main", quiet);
+  await settles(app, "id:item-uncommitted", focused);
 
   await app.keyboard.press("escape");
-  expect(background(app, "id:branch-main")).toBe(focused);
+  await settles(app, "id:branch-main", focused);
   await app.keyboard.press("left");
-  expect(background(app, project)).toBe(focused);
+  await settles(app, project, focused);
   // The arrows of the project list open the next project at once (the
   // previous one, when this one is the last).
   await app.keyboard.press("down");
