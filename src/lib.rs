@@ -9,6 +9,7 @@ mod folders;
 mod forge;
 mod icons;
 mod issue;
+mod json;
 mod keys;
 mod merge_requests;
 mod mr_panel;
@@ -463,6 +464,7 @@ pub fn App() -> impl IntoElement {
     if let Ok(tokens) = nsh_base::tokens_of(Some(include_str!("theme.json"))) {
         set_tokens(tokens);
     }
+    json::register();
     let prefs = data::load_prefs();
     let roots = data::roots(&prefs);
     // GITUBLO_SCREEN=project opens GITUBLO_PROJECT (or the first project) once
