@@ -25,7 +25,24 @@ Gitublo shows the state of all your projects in one window: what changed, on whi
 - **Merge requests and pipelines** from GitLab and GitHub, next to each branch.
 - **Find anything with ⌘K.** Projects, branches, merge requests, commits and actions, with typos forgiven.
 - **Keyboard first.** Move between panes with the arrow keys, as in Finder's column view.
-- **Big files open fast.** A 200 MB log opens in under a second.
+- **Light and fast.** Native UI, no browser engine: 68 MB of memory with 146 repositories loaded.
+
+## Performance
+
+Measured on an Apple M1 Pro (16 GB, macOS 15) with 146 repositories, release build:
+
+| What | Result |
+|---|---|
+| App size | 26 MB |
+| Memory, 146 repositories loaded | 68 MB |
+| Memory, 8 repositories | 41 MB |
+| Window on screen, list from the cache | about 0.5 s |
+| Full scan of 146 repositories | about 2 s |
+| Switch to another project | 40 to 240 ms |
+| ⌘K search over 111 projects and 12,000 commits | 9 to 14 ms per key |
+| Index a 200 MB log file | about 0.5 s, 1 MB of memory |
+
+These are single runs on one machine, not a lab benchmark.
 
 <details>
 <summary>Merge request panel</summary>
