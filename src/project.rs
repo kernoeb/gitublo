@@ -1804,22 +1804,24 @@ fn file_row(s: Screen, f: &ChangedFile) -> View {
                 .text_center(),
         )
         .child(
+            // The folder gives way first, then the file name, never the counts.
             view()
                 .flex_1()
                 .min_w(px(0.0))
+                .overflow_hidden()
                 .flex_row()
                 .child(
                     label(dir, 12.0, DIM)
                         .truncate()
                         .min_w(px(0.0))
-                        .flex_shrink(1.0),
+                        .flex_shrink(1000.0),
                 )
                 .child(
                     label(name, 12.0, FG)
                         .font_weight(FontWeight::MEDIUM)
                         .truncate()
                         .min_w(px(0.0))
-                        .flex_shrink(0.001),
+                        .flex_shrink(1.0),
                 ),
         )
         .child(counts(f, big))
