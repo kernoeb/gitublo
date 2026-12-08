@@ -104,12 +104,80 @@ pub fn co_author_entries(body: &str) -> Vec<(String, String)> {
 ///
 /// When the repository cannot be opened or `branch` names no commit.
 pub fn commits(path: &Path, branch: Option<&str>, limit: usize) -> Result<Vec<Commit>, Error> {
-    crate::gitx::log(path, branch, limit)
+    let mut list = crate::gitx::log(path, branch, limit)?;
+    unify_names(&mut list);
+    Ok(list)
+}
+
+/// Gives each email one name: a person who committed as "Ann Lee" and as
+/// "annlee" (from a web editor, say) shows as "Ann Lee" everywhere.
+/// A full name with a space wins, then the most used one.
+pub fn unify_names(list: &mut [Commit]) {
+    let mut seen: std::collections::HashMap<String, Vec<(String, usize)>> =
+        std::collections::HashMap::new();
+    for c in list.iter() {
+        for (name, email) in c.authors.iter().zip(&c.emails) {
+            let names = seen.entry(email.to_lowercase()).or_default();
+            match names.iter_mut().find(|(n, _)| n == name) {
+                Some((_, count)) => *count += 1,
+                None => names.push((name.clone(), 1)),
+            }
+        }
+    }
+    let best: std::collections::HashMap<String, String> = seen
+        .into_iter()
+        .filter(|(_, names)| names.len() > 1)
+        .filter_map(|(email, names)| {
+            let name = names
+                .into_iter()
+                .max_by_key(|(n, count)| (n.trim().contains(' '), *count))?
+                .0;
+            Some((email, name))
+        })
+        .collect();
+    if best.is_empty() {
+        return;
+    }
+    for c in list.iter_mut() {
+        for (name, email) in c.authors.iter_mut().zip(&c.emails) {
+            if let Some(b) = best.get(&email.to_lowercase()) {
+                name.clone_from(b);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn commit(author: &str, email: &str) -> Commit {
+        Commit {
+            sha: String::new(),
+            short_sha: String::new(),
+            kind: None,
+            scope: None,
+            subject: String::new(),
+            authors: vec![author.to_owned()],
+            emails: vec![email.to_owned()],
+            time: 0,
+            body: String::new(),
+            is_merge: false,
+        }
+    }
+
+    #[test]
+    fn one_name_per_email() {
+        let mut list = vec![
+            commit("annlee", "ann@example.org"),
+            commit("Ann Lee", "ann@example.org"),
+            commit("annlee", "Ann@Example.org"),
+            commit("bo", "bo@example.org"),
+        ];
+        unify_names(&mut list);
+        let names: Vec<&str> = list.iter().map(|c| c.authors[0].as_str()).collect();
+        assert_eq!(names, ["Ann Lee", "Ann Lee", "Ann Lee", "bo"]);
+    }
 
     #[test]
     fn conventional_forms() {
