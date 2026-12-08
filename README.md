@@ -27,6 +27,12 @@ Gitublo shows the state of all your projects in one window: what changed, on whi
 - **Keyboard first.** Move between panes with the arrow keys, as in Finder's column view.
 - **Light and fast.** Native UI, no browser engine: 68 MB of memory with 146 repositories loaded.
 
+## Merge requests and pipelines
+
+Each branch shows its open merge request or pull request and its pipeline. Press ⇧⌘M to read the description and see which jobs failed, even in a pipeline of 50 jobs.
+
+![The merge request panel: its pipeline and its description](docs/screenshots/merge-request.png)
+
 ## Performance
 
 Measured on an Apple M1 Pro (16 GB, macOS 15) with 146 repositories, release build:
@@ -43,13 +49,6 @@ Measured on an Apple M1 Pro (16 GB, macOS 15) with 146 repositories, release bui
 | Index a 200 MB log file | about 0.5 s, 1 MB of memory |
 
 These are single runs on one machine, not a lab benchmark.
-
-<details>
-<summary>Merge request panel</summary>
-
-![The merge request panel: its pipeline and its description](docs/screenshots/merge-request.png)
-
-</details>
 
 ## Install
 
