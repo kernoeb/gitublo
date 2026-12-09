@@ -91,19 +91,10 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
-      # nsh test and nsh package write this workspace fresh, and nsh-icon takes any nsh-core
+      # nsh package writes this workspace fresh, and nsh-icon takes any nsh-core
       # from 0.7: without the app's lockfile, cargo would add the newest next to ours.
       - name: Pin the packaging workspace to Cargo.lock
         run: mkdir -p .nsh/rust && cp Cargo.lock .nsh/rust/Cargo.lock
-
-      # App.test.tsx in a home folder of test repositories. HOME moves, so the
-      # toolchain paths are given apart. A tag's commit already passed them on main.
-      - name: UI tests
-        if: github.ref_type != 'tag' && github.event_name != 'release'
-        run: |
-          tools/test-home.sh "$RUNNER_TEMP/gitublo-home"
-          RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
-            HOME="$RUNNER_TEMP/gitublo-home" nsh test
 
       # No paid Apple account: a self-signed certificate keeps the app's identity, so
       # macOS keeps its folder access across updates. Without the secret (forks), ad hoc.
@@ -168,7 +159,8 @@ jobs:
 
   linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # A run from an empty cache takes about 40 minutes.
+    timeout-minutes: 90
     outputs:
       tar: ${{ steps.version.outputs.tar }}
       deb: ${{ steps.version.outputs.deb }}
@@ -229,6 +221,9 @@ jobs:
             . -> target
             .nsh/rust -> ../../target-package
           cache-on-failure: true
+          # A cache is never saved again under its key: a new key takes in
+          # what `nsh test` builds.
+          prefix-key: v1-rust
 
       - name: Install the NSH CLI
         run: |
@@ -240,10 +235,23 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
-      # nsh package writes this workspace fresh, and nsh-icon takes any nsh-core
+      # nsh test and nsh package write this workspace fresh, and nsh-icon takes any nsh-core
       # from 0.7: without the app's lockfile, cargo would add the newest next to ours.
       - name: Pin the packaging workspace to Cargo.lock
         run: mkdir -p .nsh/rust && cp Cargo.lock .nsh/rust/Cargo.lock
+
+      # App.test.tsx in a home folder of test repositories, headless: no display needed.
+      # HOME moves, so the toolchain paths are given apart. target-package is cleaned
+      # against the runner workspace, which holds the test runner, so the cache keeps
+      # its crates. A tag's commit already passed them on main.
+      - name: UI tests
+        if: github.ref_type != 'tag' && github.event_name != 'release'
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-package
+        run: |
+          tools/test-home.sh "$RUNNER_TEMP/gitublo-home"
+          RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+            HOME="$RUNNER_TEMP/gitublo-home" nsh test
 
       # Writes .nsh/out/Gitublo.tar.gz, a .deb that pulls GTK 4 and WebKitGTK with
       # it, and the archive the app updates from.
