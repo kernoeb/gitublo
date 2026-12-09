@@ -2,6 +2,7 @@
 
 use nsh_core::prelude::*;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -35,25 +36,57 @@ pub fn section(s: impl Into<SharedString>) -> Text {
 /// A project's monogram tile.
 pub fn tile(name: &str, size: f32) -> View {
     let color = project_color(name);
+    let font = if size < 20.0 {
+        9.0
+    } else {
+        (size * 0.4).round()
+    };
+    let letters = monogram(name);
+    // The text box is rounded up to whole pixels and holds the whole line
+    // height, so centring it leaves capitals low and left: centre their
+    // middle instead, from the font's own measures.
+    let width = text_metrics(&format!("700 {font}px system-ui"), &letters)
+        .width
+        .0;
+    let middle = signal(CAPITALS.with(|c| c.borrow().get(&font.to_bits()).copied()));
     view()
         .flex_none()
         .size(px(size))
         .rounded(px(size * 0.24))
         .bg(c(color))
-        .items_center()
-        .justify_center()
         .child(
-            label(
-                monogram(name),
-                if size < 20.0 {
-                    9.0
-                } else {
-                    (size * 0.4).round()
-                },
-                0xff_ff_ff,
-            )
-            .font_weight(FontWeight::BOLD),
+            label(letters, font, 0xff_ff_ff)
+                .font_weight(FontWeight::BOLD)
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .on_text_layout(move |g| {
+                    if let [line] = g.lines().as_slice() {
+                        let leading = line.height.0 - line.ascender.0 - line.descender.0;
+                        let mid =
+                            line.y.0 + leading / 2.0 + line.ascender.0 - line.cap_height.0 / 2.0;
+                        CAPITALS.with(|c| c.borrow_mut().insert(font.to_bits(), mid));
+                        if middle.get_untracked() != Some(mid) {
+                            middle.set(Some(mid));
+                        }
+                    }
+                })
+                .translate_x(px((size - width) / 2.0))
+                .translate_y(move || {
+                    // At 1x, macOS draws the tops of small capitals about 0.3 px
+                    // above their cap height (measured), so they look high.
+                    let thicker = if pixel_ratio() < 1.5 { 0.17 } else { 0.0 };
+                    px(size / 2.0 - middle.get().unwrap_or(size / 2.0) + thicker)
+                })
+                // Only the first tile of a size waits a frame for its measures.
+                .opacity(move || if middle.get().is_some() { 1.0_f32 } else { 0.0 }),
         )
+}
+
+thread_local! {
+    /// How far below the top of its text box the middle of the capitals
+    /// is, by font size: the same for every monogram of that size.
+    static CAPITALS: RefCell<HashMap<u32, f32>> = RefCell::default();
 }
 
 /// A shortcut as a small key cap: "⌘O" on macOS, "Ctrl+O" elsewhere.
