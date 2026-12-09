@@ -36,7 +36,7 @@ pub enum Versions<'a> {
 }
 
 /// One version of an image: its bytes, or why they were not read.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Version {
     /// The file is not in this version: added or deleted.
     Missing,
@@ -46,7 +46,7 @@ pub enum Version {
 }
 
 /// The old and new version of one image.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ImagePair {
     pub old: Version,
     pub new: Version,

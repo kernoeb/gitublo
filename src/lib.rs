@@ -8,6 +8,7 @@ mod first_run;
 mod folders;
 mod forge;
 mod icons;
+mod image_diff;
 mod issue;
 mod json;
 mod keys;

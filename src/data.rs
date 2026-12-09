@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use gitublo_core::{
-    BigFile, BranchBase, ChangedFile, Commit, DEBOUNCE, Hosts, MergeRequest, Project, Watcher,
+    BigFile, BranchBase, ChangedFile, Commit, DEBOUNCE, Hosts, MergeRequest, Picture, Project,
+    Version, Versions, Watcher,
 };
+use nsh_core::element::ImageSrc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -655,6 +657,7 @@ pub enum Diff {
     Big(Arc<Big>),
     /// A big binary file: only its size in bytes is worth showing.
     Binary(u64),
+    Image(Arc<ImageDiff>),
     Failed(String),
 }
 
@@ -665,6 +668,7 @@ impl PartialEq for Diff {
             // A big text read again is a new map of the file: drawn again.
             (Diff::Big(a), Diff::Big(b)) => Arc::ptr_eq(a, b),
             (Diff::Binary(a), Diff::Binary(b)) => a == b,
+            (Diff::Image(a), Diff::Image(b)) => a.key == b.key,
             (Diff::Failed(a), Diff::Failed(b)) => a == b,
             _ => false,
         }
@@ -737,6 +741,139 @@ pub fn big_file(path: &Path, what: &str) -> Diff {
         }
         Err(e) => Diff::Failed(e.to_string()),
     }
+}
+
+/// Images over this many pixels on a side are scaled down to it, to keep memory low.
+const IMAGE_MAX_SIDE: u32 = 4096;
+
+/// One version of an image, decoded on a background thread.
+pub enum Decoded {
+    Missing,
+    Picture { picture: Picture, bytes: u64 },
+    Failed(String),
+}
+
+/// Both versions of an image, decoded, and what makes them the same: a hash
+/// of their bytes. A reload that reads the same bytes changes nothing on screen.
+pub struct Decodeds {
+    pub old: Decoded,
+    pub new: Decoded,
+    pub key: u64,
+}
+
+/// One version of an image, ready to draw.
+pub enum Side {
+    Missing,
+    Shown(Shot),
+    Failed(String),
+}
+
+pub struct Shot {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+    pub src: ImageSrc,
+}
+
+impl Side {
+    #[must_use]
+    pub fn shot(&self) -> Option<&Shot> {
+        match self {
+            Side::Shown(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+/// The old and new version of an image, as the image view shows them.
+pub struct ImageDiff {
+    pub old: Side,
+    pub new: Side,
+    key: u64,
+}
+
+impl ImageDiff {
+    /// Makes the sources on the UI thread, from pixels decoded elsewhere.
+    #[must_use]
+    pub fn new(d: Decodeds) -> ImageDiff {
+        let side = |v: Decoded| match v {
+            Decoded::Missing => Side::Missing,
+            Decoded::Failed(e) => Side::Failed(e),
+            Decoded::Picture { picture: p, bytes } => Side::Shown(Shot {
+                width: p.width,
+                height: p.height,
+                bytes,
+                src: ImageSrc::rgba(p.drawn_width, p.drawn_height, p.pixels),
+            }),
+        };
+        ImageDiff {
+            old: side(d.old),
+            new: side(d.new),
+            key: d.key,
+        }
+    }
+
+    /// Both versions exist: the view can compare them.
+    #[must_use]
+    pub fn both(&self) -> bool {
+        !matches!(self.old, Side::Missing) && !matches!(self.new, Side::Missing)
+    }
+}
+
+/// Where the two versions of an image come from.
+pub enum ImageFrom {
+    Working,
+    Commit(String),
+    Range(BranchBase),
+}
+
+/// Reads and decodes both versions of the image at `new_path` (`old_path`
+/// before a rename).
+///
+/// # Errors
+///
+/// When the repository or the file cannot be read.
+pub fn load_images(
+    folder: &Path,
+    from: &ImageFrom,
+    old_path: &str,
+    new_path: &str,
+) -> Result<Decodeds, String> {
+    let versions = match from {
+        ImageFrom::Working => Versions::Working,
+        ImageFrom::Commit(sha) => Versions::Commit(sha),
+        ImageFrom::Range(b) => Versions::Range {
+            from: &b.base,
+            to: &b.tip,
+        },
+    };
+    let pair = gitublo_core::image_pair(folder, versions, old_path, new_path)
+        .map_err(|e| e.to_string())?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&(old_path, new_path, &pair), &mut hasher);
+    let key = std::hash::Hasher::finish(&hasher);
+    let decode = |v: Version| match v {
+        Version::Missing => Decoded::Missing,
+        Version::TooBig(size) => Decoded::Failed(format!(
+            "Too big to show: {}",
+            crate::style::format_size(size)
+        )),
+        Version::Bytes(b) => match gitublo_core::decode_picture(&b, IMAGE_MAX_SIDE) {
+            Ok(picture) => Decoded::Picture {
+                picture,
+                bytes: b.len() as u64,
+            },
+            Err(e) => {
+                log::debug!("image {new_path}: {e}");
+                Decoded::Failed("This image cannot be read".to_owned())
+            }
+        },
+    };
+    Ok(Decodeds {
+        old: decode(pair.old),
+        new: decode(pair.new),
+        key,
+    })
 }
 
 /// Above this size a patch is not split by file: it shows whole, as plain lines.
@@ -874,6 +1011,18 @@ pub struct DiffPrefs {
     pub hide_whitespace: bool,
     pub wrap: bool,
     pub whole_file: bool,
+    /// How a changed image shows.
+    pub image_mode: ImageMode,
+}
+
+/// How a changed image shows: side by side, or one over the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImageMode {
+    #[default]
+    TwoUp,
+    Swipe,
+    OnionSkin,
 }
 
 impl Default for DiffPrefs {
@@ -884,6 +1033,7 @@ impl Default for DiffPrefs {
             hide_whitespace: true,
             wrap: false,
             whole_file: false,
+            image_mode: ImageMode::TwoUp,
         }
     }
 }
@@ -1350,10 +1500,14 @@ mod more_tests {
             hide_whitespace: false,
             wrap: true,
             whole_file: false,
+            image_mode: ImageMode::Swipe,
         };
         assert_eq!(d.summary(), "Lines · side by side · wrapped");
         let prefs: Prefs = serde_json::from_slice(br#"{"diff":{"highlight":1}}"#).unwrap();
         assert_eq!(prefs.diff.highlight, 1);
+        assert_eq!(prefs.diff.image_mode, ImageMode::TwoUp);
+        let onion: DiffPrefs = serde_json::from_slice(br#"{"image_mode":"onion-skin"}"#).unwrap();
+        assert_eq!(onion.image_mode, ImageMode::OnionSkin);
         assert!(prefs.diff.hide_whitespace);
         assert!(!prefs.show_all);
     }

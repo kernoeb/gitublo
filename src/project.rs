@@ -1897,6 +1897,7 @@ fn counts(f: &ChangedFile, big: bool) -> View {
 fn file_diff(s: Screen) -> Signal<Load<Diff>> {
     let diff = signal(Load::<Diff>::Loading);
     let generation = Rc::new(Cell::new(0u64));
+    let last_image = Rc::new(std::cell::RefCell::new(None::<(Option<Item>, String)>));
     effect(move || {
         let current = generation.get() + 1;
         generation.set(current);
@@ -1914,6 +1915,17 @@ fn file_diff(s: Screen) -> Signal<Load<Diff>> {
             return;
         };
         let uncommitted = s.shown.get() == Some(Item::Uncommitted);
+        if gitublo_core::is_image(&f.path) {
+            // Another image blanks the view; a reload of the same one keeps it.
+            let shown = (s.shown.get(), f.path.clone());
+            if last_image.borrow().as_ref() != Some(&shown) {
+                untracked(|| diff.set(Load::Loading));
+                *last_image.borrow_mut() = Some(shown);
+            }
+            load_image(s, diff, &files, &f, current, generation.clone());
+            return;
+        }
+        *last_image.borrow_mut() = None;
         if !(uncommitted && f.size_bytes > BIG) {
             untracked(|| diff.set(Load::Ready(files.diff_of(&f.path))));
             return;
@@ -1933,6 +1945,55 @@ fn file_diff(s: Screen) -> Signal<Load<Diff>> {
         });
     });
     diff
+}
+
+/// Reads and decodes both versions of the image `f` off the UI thread.
+fn load_image(
+    s: Screen,
+    diff: Signal<Load<Diff>>,
+    files: &Files,
+    f: &ChangedFile,
+    current: u64,
+    latest: Rc<Cell<u64>>,
+) {
+    let from = match s.shown.get() {
+        Some(Item::Uncommitted) => data::ImageFrom::Working,
+        Some(Item::Commit(sha)) => data::ImageFrom::Commit(sha),
+        Some(Item::Whole) => match s.base.get() {
+            Load::Ready(Some(b)) => data::ImageFrom::Range(b),
+            _ => return,
+        },
+        None => return,
+    };
+    let Some(folder) = s.key.with(|k| k.as_ref().map(|k| k.folder.clone())) else {
+        return;
+    };
+    let new_path = f.path.clone();
+    let old_path = match files.diff_of(&f.path) {
+        Diff::Patch(text) if f.status == FileStatus::Renamed => renamed_from(&text),
+        _ => None,
+    }
+    .unwrap_or_else(|| new_path.clone());
+    spawn(async move {
+        let loaded =
+            blocking(move || data::load_images(&folder, &from, &old_path, &new_path)).await;
+        if latest.get() != current {
+            return;
+        }
+        diff.set(match loaded {
+            Ok(Ok(d)) => Load::Ready(Diff::Image(Arc::new(data::ImageDiff::new(d)))),
+            Ok(Err(e)) => Load::Failed(e),
+            Err(e) => Load::Failed(e.to_string()),
+        });
+    });
+}
+
+/// The old path in a file's patch, when it was renamed.
+fn renamed_from(patch: &str) -> Option<String> {
+    patch
+        .lines()
+        .find_map(|l| l.strip_prefix("rename from "))
+        .map(str::to_owned)
 }
 
 /// What the diff column's body is: a patch, which a reload updates in place,
@@ -1990,6 +2051,12 @@ fn diff_column(ctx: &Ctx, s: Screen) -> View {
                 ),
         )
     });
+    let both =
+        computed(move || diff.with(|d| matches!(d, Load::Ready(Diff::Image(i)) if i.both())));
+    let image_modes = {
+        let ctx = ctx.clone();
+        dynamic(move || both.get().then(|| crate::image_diff::mode_switch(&ctx)))
+    };
     let menu = s.menu;
     let options = view()
         .flex_row()
@@ -2027,6 +2094,7 @@ fn diff_column(ctx: &Ctx, s: Screen) -> View {
                 .border_b_1()
                 .border_color(hairline())
                 .child(view().flex_1().min_w(px(0.0)).child(header))
+                .child(image_modes)
                 .child(options),
         )
         .child(diff_body(ctx, s, diff))
@@ -2067,6 +2135,7 @@ fn no_lines(patch: &str) -> Option<String> {
 
 fn diff_body(ctx: &Ctx, s: Screen, diff: Signal<Load<Diff>>) -> AnyElement {
     let prefs = ctx.prefs;
+    let ctx = ctx.clone();
     // The patch on screen. A reload of the same file only changes this text,
     // so the DiffView stays and keeps its scroll position.
     let patch = signal(None::<SharedString>);
@@ -2102,6 +2171,7 @@ fn diff_body(ctx: &Ctx, s: Screen, diff: Signal<Load<Diff>>) -> AnyElement {
                 message(&format!("Binary file · {}", format_size(size)), DIM)
             }
             Some(Load::Ready(Diff::Big(big))) => big_view(big),
+            Some(Load::Ready(Diff::Image(d))) => crate::image_diff::image_view(&ctx, d),
             Some(Load::Ready(Diff::Patch(text))) if no_lines(&text).is_some() => {
                 message(&no_lines(&text).unwrap_or_default(), DIM)
             }

@@ -253,3 +253,28 @@ test("a picked commit stays picked after a refresh", async () => {
   expect(app.texts()).toContain("First version");
   expect(background(app, "id:item-uncommitted")).not.toBe(picked);
 });
+
+// Only with shop-frontend open on an uncommitted change to public/logo.png.
+test("a changed image shows in 2-up, swipe and onion skin", async () => {
+  const app = await open(".", { width: 1440, height: 900, platform: "macos" });
+  if (firstRun(app.texts())) return;
+  await app.waitUntil(() => loaded(app.texts()), { timeout: 30000 });
+  if (!app.texts().includes("~/code/work/shop-frontend")) return;
+  try {
+    await app.waitFor("text:logo.png", { timeout: 10000 });
+  } catch {
+    return;
+  }
+  await app.press("text:logo.png");
+  await app.waitFor("id:image-diff");
+  await app.press("id:image-mode-2-up");
+  await app.waitFor("Before");
+  expect(app.texts()).toContain("After");
+  expect(app.shows("id:image-slider")).toBe(false);
+  await app.press("id:image-mode-swipe");
+  await app.waitFor("id:image-slider");
+  await app.press("id:image-mode-onion-skin");
+  await app.waitFor("id:image-slider");
+  await app.press("id:image-mode-2-up");
+  await app.waitUntil(() => !app.shows("id:image-slider"), { timeout: 5000 });
+});
