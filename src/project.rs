@@ -1523,14 +1523,16 @@ fn commit_row(
             white_a(0.035),
         )
         .on_press(move || pick_item(s, Item::Commit(sha.clone())))
-        // Merges are grey and quiet, so the eye skips them.
-        // Right-aligned, so the gap to the subject is the same for "ci" and "chore".
+        // Merges are grey and quiet, so the eye skips them. A commit with no
+        // type has no label, so its subject starts where the others' types do.
         .child(if merge {
-            label("merge", 11.0, DIM).flex_none()
+            Some(label("merge", 11.0, DIM).flex_none())
         } else {
-            label(short_type(&kind), 11.0, tag_color(&kind))
-                .font_weight(FontWeight::SEMIBOLD)
-                .flex_none()
+            (!kind.is_empty()).then(|| {
+                label(short_type(&kind), 11.0, tag_color(&kind))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex_none()
+            })
         })
         .child(
             label(cm.subject.clone(), 12.0, if merge { DIM } else { FG })
