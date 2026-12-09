@@ -23,7 +23,7 @@ Cargo workspace with 2 crates: the app (`.`, package `nsh-app-gitublo`) and `cor
 - `add_sheet.rs`, `adding.rs`, `folders.rs`, `watched.rs`, `first_run.rs`: adding and listing folders.
 - `diff_menu.rs`, `style.rs`, `icons.rs`, `widgets.rs`, `theme.json`.
 
-Other files: `nsh.json` (app metadata), `deny.toml` (allowed licences), `clippy.toml`, `App.test.tsx` (headless UI test), `tools/test-home.sh` (test home folder), `tools/make-icon.swift`, `assets/` (icons), `docs/screenshots/`.
+Other files: `nsh.json` (app metadata), `deny.toml` (allowed licences), `clippy.toml`, `App.test.tsx` (headless UI test), `tools/test-home.sh` (test home folder), `tools/demo/` (demo data for screenshots), `tools/make-icon.swift`, `assets/` (icons), `docs/screenshots/`.
 
 ## Build, test and check
 
@@ -107,6 +107,15 @@ Gitublo never writes to a repository or a server.
 - `GITUBLO_TIMING=1`: logs the time of each search and the size of the index.
 - `GITUBLO_PALETTE_COMMITS=<n>`: commits indexed per project in the palette (default 200).
 - `GITUBLO_UPDATE_URL=http://127.0.0.1:<port>/latest.json`: checks this manifest for updates instead of GitHub, to test a packaged app. Loopback HTTP only.
+
+## README screenshots
+
+`docs/screenshots/` holds 2 screenshots of invented data, 1440 × 900 points on a Retina screen (2880 × 1800 pixels). To make them again:
+1. Build the demo: `tools/demo/mkdemo.sh /tmp/gitublo-demo` (repositories and config, macOS only) and `tools/demo/mkfixture.py /tmp/gitublo-demo-fixture` (merge requests, pipelines, pictures).
+2. Run `HOME=/tmp/gitublo-demo GITUBLO_FORGE_FIXTURE=/tmp/gitublo-demo-fixture GITUBLO_SCREEN=project GITUBLO_PROJECT=shop-frontend cargo run`.
+3. Size the window to 1440 × 900 on the Retina screen, focus it, and capture it with `screencapture -x -o -l <window id>`.
+- `project.png`: as it opens, on the uncommitted changes.
+- `merge-request.png`: pick the commit "suggest products while typing", then press ⇧⌘M. Clicks sent with `osascript` do not reach the app; keys do: ⌘2, type "suggest products", ↓ twice, then ⌘2, ⌘A and Delete to clear the filter.
 
 ## Conventions
 
