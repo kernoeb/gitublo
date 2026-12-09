@@ -457,3 +457,81 @@ fn commit_files_and_the_whole_branch() {
     // On the default branch there is no "whole branch".
     assert_eq!(branch_base(&repo, "refs/heads/main").unwrap(), None);
 }
+
+fn png(w: u32, h: u32, shade: u8) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(w, h, image::Rgba([shade, 0, 0, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+
+fn commit_bytes(dir: &Path, file: &str, bytes: &[u8], msg: &str) {
+    fs::write(dir.join(file), bytes).unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", msg]);
+}
+
+#[test]
+fn old_and_new_versions_of_images() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(&t.path().join("r"));
+    let (one, two, three) = (png(4, 2, 10), png(6, 3, 20), png(2, 2, 30));
+    commit_bytes(&repo, "logo.png", &one, "feat: logo");
+    let first = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    commit_bytes(&repo, "logo.png", &two, "feat: new logo");
+    let changed = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    commit_bytes(&repo, "icon.png", &three, "feat: icon");
+    let added = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    fs::remove_file(repo.join("icon.png")).unwrap();
+    git(&repo, &["commit", "-q", "-am", "chore: no icon"]);
+    let deleted = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    let bytes = |v: Version| match v {
+        Version::Bytes(b) => Some(b),
+        _ => None,
+    };
+
+    let p = image_pair(&repo, Versions::Commit(&changed), "logo.png", "logo.png").unwrap();
+    assert_eq!(bytes(p.old).as_deref(), Some(one.as_slice()));
+    assert_eq!(bytes(p.new).as_deref(), Some(two.as_slice()));
+    // The first commit has no parent: its files are added.
+    let p = image_pair(&repo, Versions::Commit(&first), "logo.png", "logo.png").unwrap();
+    assert_eq!(p.old, Version::Missing);
+    let p = image_pair(&repo, Versions::Commit(&added), "icon.png", "icon.png").unwrap();
+    assert_eq!(
+        (p.old, bytes(p.new)),
+        (Version::Missing, Some(three.clone()))
+    );
+    let p = image_pair(&repo, Versions::Commit(&deleted), "icon.png", "icon.png").unwrap();
+    assert_eq!(
+        (bytes(p.old), p.new),
+        (Some(three.clone()), Version::Missing)
+    );
+    let range = Versions::Range {
+        from: &first,
+        to: &deleted,
+    };
+    let p = image_pair(&repo, range, "logo.png", "logo.png").unwrap();
+    assert_eq!(bytes(p.old).as_deref(), Some(one.as_slice()));
+    assert_eq!(bytes(p.new).as_deref(), Some(two.as_slice()));
+
+    // Uncommitted: HEAD against the disk. Reading never writes under .git.
+    let four = png(8, 8, 40);
+    fs::write(repo.join("logo.png"), &four).unwrap();
+    fs::write(repo.join("new.png"), &one).unwrap();
+    let before = snapshot(&repo.join(".git"));
+    let p = image_pair(&repo, Versions::Working, "logo.png", "logo.png").unwrap();
+    assert_eq!(bytes(p.old).as_deref(), Some(two.as_slice()));
+    assert_eq!(bytes(p.new).as_deref(), Some(four.as_slice()));
+    let p = image_pair(&repo, Versions::Working, "new.png", "new.png").unwrap();
+    assert_eq!((p.old, bytes(p.new)), (Version::Missing, Some(one.clone())));
+    fs::remove_file(repo.join("logo.png")).unwrap();
+    let p = image_pair(&repo, Versions::Working, "logo.png", "logo.png").unwrap();
+    assert_eq!((bytes(p.old), p.new), (Some(two.clone()), Version::Missing));
+    assert_eq!(snapshot(&repo.join(".git")), before);
+
+    let pic = decode_picture(&two, 4096).unwrap();
+    assert_eq!((pic.width, pic.height), (6, 3));
+    assert_eq!(&pic.pixels[..4], &[20, 0, 0, 255]);
+}

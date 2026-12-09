@@ -11,7 +11,7 @@ rust-version = "1.97"
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 log = "0.4.35"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 memchr = "2.8.4"
 gix = { version = "0.91.0", default-features = false, features = ["revision", "sha1"] }
 notify = "9.0.0"
