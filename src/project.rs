@@ -2053,31 +2053,34 @@ fn diff_column(ctx: &Ctx, s: Screen) -> View {
     });
     let both =
         computed(move || diff.with(|d| matches!(d, Load::Ready(Diff::Image(i)) if i.both())));
+    let image = computed(move || diff.with(|d| matches!(d, Load::Ready(Diff::Image(_)))));
     let image_modes = {
         let ctx = ctx.clone();
         dynamic(move || both.get().then(|| crate::image_diff::mode_switch(&ctx)))
     };
     let menu = s.menu;
-    let options = view()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .gap(px(6.0))
-        .h(px(26.0))
-        .px(px(8.0))
-        .rounded(px(6.0))
-        .cursor(Cursor::Pointer)
-        .hover(|st| st.bg(white_a(0.06)))
-        .label("Diff options")
-        .test_id("diff-options")
-        .on_press(move || menu.update(|m| *m = !*m))
-        .child(icons::sliders(15.0, c(DIM)))
-        .child(
-            text(move || prefs.with(|p| p.diff.summary()))
-                .text_size(px(12.0))
-                .text_color(c(DIM)),
-        )
-        .child(crate::widgets::small_key("mod+d"));
+    let options = move || {
+        view()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap(px(6.0))
+            .h(px(26.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .cursor(Cursor::Pointer)
+            .hover(|st| st.bg(white_a(0.06)))
+            .label("Diff options")
+            .test_id("diff-options")
+            .on_press(move || menu.update(|m| *m = !*m))
+            .child(icons::sliders(15.0, c(DIM)))
+            .child(
+                text(move || prefs.with(|p| p.diff.summary()))
+                    .text_size(px(12.0))
+                    .text_color(c(DIM)),
+            )
+            .child(crate::widgets::small_key("mod+d"))
+    };
     view()
         .flex_1()
         .min_w(px(0.0))
@@ -2095,7 +2098,8 @@ fn diff_column(ctx: &Ctx, s: Screen) -> View {
                 .border_color(hairline())
                 .child(view().flex_1().min_w(px(0.0)).child(header))
                 .child(image_modes)
-                .child(options),
+                // Lines, words and whitespace mean nothing for a picture.
+                .child(dynamic(move || (!image.get()).then(options))),
         )
         .child(diff_body(ctx, s, diff))
 }
