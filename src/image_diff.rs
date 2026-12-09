@@ -73,6 +73,9 @@ pub fn image_view(ctx: &Ctx, d: Arc<ImageDiff>) -> View {
     let size = signal((0.0f32, 0.0f32));
     // Where the slider is, from 0 (the new image only) to 1 (the old one only).
     let at = signal(0.5f32);
+    // The mode alone: any other change to the prefs would rebuild the slider
+    // under the pointer and end its drag.
+    let mode = computed(move || prefs.with(|p| p.diff.image_mode));
     let body = dynamic(move || {
         let (w, h) = size.get();
         if w <= 0.0 || h <= 0.0 {
@@ -85,7 +88,7 @@ pub fn image_view(ctx: &Ctx, d: Arc<ImageDiff>) -> View {
                 (old, _) => one(old, "Deleted", RED, w, h),
             };
         }
-        match prefs.with(|p| p.diff.image_mode) {
+        match mode.get() {
             ImageMode::TwoUp => two_up(&d, w, h),
             mode => stacked(&d, mode, at, w, h),
         }
@@ -292,7 +295,9 @@ fn the_slider(mode: ImageMode, at: Signal<f32>) -> impl IntoElement {
             "Opacity of the old image"
         })
         .test_id("image-slider")
-        .track_style(|s| s.w_full().h(px(20.0)).justify_center())
+        // Inset by half a thumb: at either end the thumb stays inside the
+        // track, where presses reach it.
+        .track_style(|s| s.w_full().h(px(20.0)).px(px(7.0)).justify_center())
         .indicator_style(|s| s.h(px(3.0)).rounded(px(2.0)).bg(white_a(0.14)))
         .range_style(|s| s.rounded(px(2.0)).bg(white_a(0.32)))
         .thumb_style(|s| {
