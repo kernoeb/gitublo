@@ -77,7 +77,7 @@ jobs:
           cache-on-failure: true
           # A cache is never saved again under its key: a new key takes in
           # what `nsh test` builds.
-          prefix-key: v1-rust
+          prefix-key: v2-rust
 
       - name: Install the NSH CLI
         run: |
