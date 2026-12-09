@@ -104,7 +104,35 @@ jobs:
           RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
             HOME="$RUNNER_TEMP/gitublo-home" nsh test
 
-      # No paid Apple account: the app is signed ad hoc, so macOS quarantines a download.
+      # No paid Apple account: a self-signed certificate keeps the app's identity, so
+      # macOS keeps its folder access across updates. Without the secret (forks), ad hoc.
+      - name: Signing keychain
+        env:
+          CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [ -z "$CERT_P12" ]; then
+            echo "No signing certificate: the app is signed ad hoc"
+            exit 0
+          fi
+          umask 077
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(openssl rand -hex 16)
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/codesign.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/codesign.p12" -k "$keychain" -P "$CERT_PASSWORD" \
+            -T /usr/bin/codesign -f pkcs12 > /dev/null
+          rm -f "$RUNNER_TEMP/codesign.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          # codesign takes an untrusted certificate by its hash, not by its name.
+          sign=$(security find-identity -p codesigning "$keychain" | awk '/Gitublo self-signed/ {print $2; exit}')
+          [ -n "$sign" ] || { echo "The certificate did not import" >&2; exit 1; }
+          echo "SIGN=$sign" >> "$GITHUB_ENV"
+
+      # The app is not notarised, so macOS quarantines a download.
       # With "updater" in nsh.json, it also writes the archive the app updates from.
       - name: Package
         env:
@@ -115,8 +143,13 @@ jobs:
           CARGO_PROFILE_RUNNER_LTO: ${{ (github.ref_type == 'tag' || github.event_name == 'release') && 'fat' || 'off' }}
           CARGO_PROFILE_RUNNER_CODEGEN_UNITS: ${{ (github.ref_type == 'tag' || github.event_name == 'release') && '1' || '16' }}
         run: |
-          nsh package --target macos --app-version "$VERSION"
+          nsh package --target macos --app-version "$VERSION" ${SIGN:+--sign "$SIGN"}
           mv ".nsh/out/$UPDATE" .
+          codesign -d -r- .nsh/out/Gitublo.app
+
+      - name: Remove the signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
 
       # ditto keeps the bundle's signature and attributes, which a plain zip loses.
       - name: Zip the app
