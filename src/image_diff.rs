@@ -71,7 +71,7 @@ pub fn mode_switch(ctx: &Ctx) -> View {
 pub fn image_view(ctx: &Ctx, d: Arc<ImageDiff>) -> View {
     let prefs = ctx.prefs;
     let size = signal((0.0f32, 0.0f32));
-    // Where the slider is, from 0 (the old image) to 1 (the new one).
+    // Where the slider is, from 0 (the new image only) to 1 (the old one only).
     let at = signal(0.5f32);
     let body = dynamic(move || {
         let (w, h) = size.get();
@@ -166,8 +166,8 @@ fn two_up(d: &ImageDiff, w: f32, h: f32) -> View {
         .flex_row()
         .items_end()
         .gap(px(GAP))
-        .child(half(&d.old, "Before"))
         .child(half(&d.new, "After"))
+        .child(half(&d.old, "Before"))
 }
 
 /// A picture scaled to fit `w` × `h`, on a checkerboard, or why it cannot show.
@@ -237,23 +237,23 @@ fn stacked(d: &ImageDiff, mode: ImageMode, at: Signal<f32>, w: f32, h: f32) -> V
         )
     };
     let layers = match mode {
-        // The old image on the left of the slider, over its own checkerboard,
-        // and the new one on the right: Before and After under them read the same way.
+        // The new image left of the line, which follows the thumb, and the old
+        // one right of it, as After and Before read under them.
         ImageMode::Swipe => [
-            place(new),
+            place(old),
             view()
                 .absolute()
                 .left(px(0.0))
                 .top(px(0.0))
                 .h(px(bh))
-                .w(move || px(bw * (1.0 - at.get())))
+                .w(move || px(bw * at.get()))
                 .overflow_hidden()
                 .border_r_1()
                 .border_color(white_a(0.6))
                 .child(checker(bw, bh))
-                .child(place(old)),
+                .child(place(new)),
         ],
-        _ => [place(old), place(new).opacity(move || at.get())],
+        _ => [place(new), place(old).opacity(move || at.get())],
     };
     let frame = framed(bw, bh, layers);
     let width = (bw + 2.0).max(320.0);
@@ -264,9 +264,9 @@ fn stacked(d: &ImageDiff, mode: ImageMode, at: Signal<f32>, w: f32, h: f32) -> V
             .items_start()
             .gap(px(14.0))
             .pt(px(4.0))
-            .child(end_caption("Before", old))
+            .child(end_caption("After", new))
             .child(view().flex_1().pt(px(8.0)).child(the_slider(mode, at)))
-            .child(end_caption("After", new)),
+            .child(end_caption("Before", old)),
     )
 }
 
@@ -287,9 +287,9 @@ fn the_slider(mode: ImageMode, at: Signal<f32>) -> impl IntoElement {
         .step(0.0)
         .value(move || SliderValue::Single(f64::from(at.get())))
         .accessibility_label(if mode == ImageMode::Swipe {
-            "How much of the new image shows"
+            "Where the new image ends"
         } else {
-            "Opacity of the new image"
+            "Opacity of the old image"
         })
         .test_id("image-slider")
         .track_style(|s| s.w_full().h(px(20.0)).justify_center())
