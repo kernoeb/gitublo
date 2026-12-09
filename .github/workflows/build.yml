@@ -24,7 +24,8 @@ env:
 jobs:
   macos:
     runs-on: macos-26
-    timeout-minutes: 60
+    # A run from an empty cache takes about an hour.
+    timeout-minutes: 90
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       zip: ${{ steps.version.outputs.zip }}
