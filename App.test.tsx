@@ -261,7 +261,10 @@ test("a changed image shows in 2-up, swipe and onion skin", async () => {
   const app = await open(".", { width: 1440, height: 900, platform: "macos" });
   if (firstRun(app.texts())) return;
   await app.waitUntil(() => loaded(app.texts()), { timeout: 30000 });
-  if (!app.texts().includes("~/code/work/shop-frontend")) return;
+  // The demo home only; the app may reopen on another of its projects.
+  if (!app.texts().includes("shop-frontend")) return;
+  await app.press("id:project-shop-frontend");
+  await app.waitFor("~/code/work/shop-frontend");
   try {
     await app.waitFor("text:logo.png", { timeout: 10000 });
   } catch {
@@ -286,7 +289,10 @@ test("tagged commits show their tags in the history and the details", async () =
   const app = await open(".", { width: 1440, height: 900, platform: "macos" });
   if (firstRun(app.texts())) return;
   await app.waitUntil(() => loaded(app.texts()), { timeout: 30000 });
-  if (!app.texts().includes("~/code/work/shop-frontend")) return;
+  // The demo home only; the app may reopen on another of its projects.
+  if (!app.texts().includes("shop-frontend")) return;
+  await app.press("id:project-shop-frontend");
+  await app.waitFor("~/code/work/shop-frontend");
   await app.waitFor("text:v2.3.0", { timeout: 10000 });
   expect(app.texts()).toContain("v2.2.1");
   expect(app.shows("id:detail-tags")).toBe(false);
