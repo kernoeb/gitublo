@@ -90,6 +90,11 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
+      # nsh test and nsh package write this workspace fresh, and nsh-icon takes any nsh-core
+      # from 0.7: without the app's lockfile, cargo would add the newest next to ours.
+      - name: Pin the packaging workspace to Cargo.lock
+        run: mkdir -p .nsh/rust && cp Cargo.lock .nsh/rust/Cargo.lock
+
       # App.test.tsx in a home folder of test repositories. HOME moves, so the
       # toolchain paths are given apart. A tag's commit already passed them on main.
       - name: UI tests
@@ -200,6 +205,11 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
+
+      # nsh package writes this workspace fresh, and nsh-icon takes any nsh-core
+      # from 0.7: without the app's lockfile, cargo would add the newest next to ours.
+      - name: Pin the packaging workspace to Cargo.lock
+        run: mkdir -p .nsh/rust && cp Cargo.lock .nsh/rust/Cargo.lock
 
       # Writes .nsh/out/Gitublo.tar.gz, a .deb that pulls GTK 4 and WebKitGTK with
       # it, and the archive the app updates from.
