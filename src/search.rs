@@ -526,12 +526,20 @@ fn scan(
 }
 
 /// A bonus when the query appears whole in `title`, larger at its start.
+/// Spaces, hyphens and other separators are left out of both, so
+/// "squads cli" finds `squads-cli`.
 fn whole_bonus(title: &str, query: &str, letters: usize) -> u32 {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() || query.contains(char::is_whitespace) {
+    let bare = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let query = bare(query);
+    if query.is_empty() {
         return 0;
     }
-    let per_letter = match title.to_lowercase().find(&query) {
+    let per_letter = match bare(title).find(&query) {
         Some(0) => 24,
         Some(_) => 16,
         None => return 0,
@@ -781,6 +789,27 @@ mod tests {
         assert_eq!(titles(&r, Group::Projects), vec!["gitublo"]);
         let hit = &r.groups[0].1[0];
         assert_eq!(hit.title_marks, vec![0, 2, 4, 5, 6]);
+    }
+
+    #[test]
+    fn a_space_in_the_query_matches_a_hyphen_in_the_name() {
+        let mut c = corpus();
+        c.entries
+            .push(entry(Group::Projects, "squads-cli", "~/code/squads-cli", 1));
+        c.names.insert("id-sq".into(), "squads-cli".into());
+        lock(&c.commits).insert(
+            "id-sq".into(),
+            vec![IndexedCommit {
+                line: "fix(chats): show a message the client sent twice".into(),
+                sha: format!("{:040x}", 7).into(),
+                author: Arc::from("Ada"),
+                time: 7,
+            }]
+            .into(),
+        );
+        let r = search(&c, "squads cli", None);
+        assert_eq!(r.groups[0].0, Group::Projects);
+        assert_eq!(r.groups[0].1[0].title, "squads-cli");
     }
 
     #[test]
