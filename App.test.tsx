@@ -171,23 +171,25 @@ test("the arrow keys move between the panes", async () => {
   const project = `id:project-${name}`;
   await app.press(project);
   await app.waitFor("id:item-uncommitted");
-  await app.waitFor("id:branch-main");
+  // The test home's project is on main, the demo's on a feature branch.
+  const branch = name === "shop-frontend" ? "id:branch-feat/search-suggestions" : "id:branch-main";
+  await app.waitFor(branch);
   const focused = background(app, project);
-  const quiet = background(app, "id:branch-main");
+  const quiet = background(app, branch);
   expect(focused).toBeDefined();
   expect(quiet).toBeDefined();
   expect(focused).not.toBe(quiet);
 
   await app.keyboard.press("right");
   await settles(app, project, quiet);
-  await settles(app, "id:branch-main", focused);
+  await settles(app, branch, focused);
 
   await app.keyboard.press("enter");
-  await settles(app, "id:branch-main", quiet);
+  await settles(app, branch, quiet);
   await settles(app, "id:item-uncommitted", focused);
 
   await app.keyboard.press("escape");
-  await settles(app, "id:branch-main", focused);
+  await settles(app, branch, focused);
   await app.keyboard.press("left");
   await settles(app, project, focused);
   // The arrows of the project list open the next project at once (the
