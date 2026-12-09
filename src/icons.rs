@@ -30,6 +30,9 @@ pub fn search(size: f32, color: AdaptiveColor) -> Svg {
 pub fn worktree(size: f32, color: AdaptiveColor) -> Svg {
     icon(Lucide::GitBranch, size, color)
 }
+pub fn arrow_up(size: f32, color: AdaptiveColor) -> Svg {
+    icon(Lucide::ArrowUp, size, color)
+}
 pub fn star(size: f32, color: AdaptiveColor) -> Svg {
     icon(STAR, size, color)
 }

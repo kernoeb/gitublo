@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gitublo_core::{
     BranchBase, ChangeSummary, ChangedFile, Commit, FileStatus, MergeRequest, PipelineStatus,
-    Project, RemoteKind, Visibility,
+    Project, RemoteKind, Unpushed, Visibility,
 };
 use nsh_base::{
     DiffInline, DiffLayout, DiffView, DiffViewApi, DiffViewClasses, DiffViewEvent, diff_view,
@@ -30,9 +30,7 @@ use crate::style::{
     tilde, white_a,
 };
 use crate::widgets::SelectableRow;
-use crate::widgets::{
-    Badge, avatar, badge, faces, filter_field, key_cap, label, mono, section, tile, tip,
-};
+use crate::widgets::{Badge, badge, faces, filter_field, key_cap, label, mono, section, tile, tip};
 use crate::{Ctx, Focus, Pane};
 
 const MIDDLE_W: f32 = 330.0;
@@ -206,6 +204,8 @@ pub(crate) struct Screen {
     current: Memo<Option<BranchRow>>,
     key: Memo<Option<LoadKey>>,
     commits: Signal<Load<Rc<Vec<Commit>>>>,
+    /// The commits of the row's branch that its upstream does not have.
+    unpushed: Signal<Option<Rc<Unpushed>>>,
     changes: Signal<Load<Rc<Files>>>,
     base: Signal<Load<Option<BranchBase>>>,
     /// The row the history, changes and base above were loaded for.
@@ -473,6 +473,7 @@ fn screen_state(ctx: &Ctx, id: &str) -> Screen {
         current,
         key,
         commits,
+        unpushed: signal(None),
         changes,
         base,
         loaded,
@@ -632,6 +633,7 @@ fn load_row(ctx: &Ctx, s: Screen, opened: std::time::Instant) {
                 batch(|| {
                     s.loaded.set(None);
                     s.commits.set(Load::Loading);
+                    s.unpushed.set(None);
                     s.changes.set(Load::Loading);
                     s.base.set(Load::Loading);
                 });
@@ -654,18 +656,19 @@ fn load_row(ctx: &Ctx, s: Screen, opened: std::time::Instant) {
                     (None, _) => None,
                 };
                 if !worktree && rev.is_none() {
-                    return (Err(MISSING.to_owned()), None, None);
+                    return (Err(MISSING.to_owned()), None, None, None);
                 }
                 let commits = data::load_commits(&folder, rev.as_deref());
+                let unpushed = data::load_unpushed(&folder, rev.as_deref());
                 let base = data::load_base(&folder, rev.as_deref().unwrap_or("HEAD"));
                 let changes = worktree.then(|| data::load_changes(&folder));
-                (commits, base, changes)
+                (commits, unpushed, base, changes)
             })
             .await;
             if latest.get() != current {
                 return;
             }
-            let Ok((commits, base, changes)) = loaded else {
+            let Ok((commits, unpushed, base, changes)) = loaded else {
                 return;
             };
             if let (Ok(list), Some(remote)) = (&commits, &remote) {
@@ -684,6 +687,7 @@ fn load_row(ctx: &Ctx, s: Screen, opened: std::time::Instant) {
                     Ok(c) => Load::Ready(Rc::new(c)),
                     Err(e) => Load::Failed(e),
                 });
+                s.unpushed.set(unpushed.map(Rc::new));
                 s.base.set(Load::Ready(base));
                 s.changes.set(match changes {
                     Some(Ok(c)) => Load::Ready(Rc::new(c)),
@@ -1339,6 +1343,19 @@ fn visible_commits(all: &[Commit], query: &str) -> Vec<usize> {
         .collect()
 }
 
+/// The width of the age column: that of the widest age shown, so a list of
+/// "1d" leaves no gap sized for "13h".
+fn age_width(all: &[Commit], rows: &[HistoryRow]) -> f32 {
+    rows.iter()
+        .map(|r| {
+            text_metrics("12px system-ui", &ago_short(all[r.commit].time))
+                .width
+                .0
+        })
+        .fold(0.0_f32, f32::max)
+        .ceil()
+}
+
 /// A history row: a commit, with its day heading when it starts a day.
 struct HistoryRow {
     day: Option<String>,
@@ -1371,6 +1388,7 @@ fn history(ctx: &Ctx, s: Screen) -> View {
                 commit: i,
             });
         }
+        let age_w = age_width(&all, &rows);
         let rows = Rc::new(rows);
         let host = s.host.get();
         let host = Rc::new(host);
@@ -1389,7 +1407,14 @@ fn history(ctx: &Ctx, s: Screen) -> View {
                                     .pt(px(6.0))
                                     .pb(px(2.0))
                             }))
-                            .child(commit_row(s, pictures, host.as_deref(), cm)),
+                            .child(commit_row(
+                                s,
+                                pictures,
+                                host.as_deref(),
+                                cm,
+                                ahead_of(s, cm),
+                                age_w,
+                            )),
                     )
                 })
             })
@@ -1401,12 +1426,17 @@ fn history(ctx: &Ctx, s: Screen) -> View {
     view().flex_1().min_h(px(0.0)).child(list)
 }
 
-fn calm(s: &str, color: u32) -> View {
-    view().p(px(14.0)).child(label(s.to_owned(), 12.0, color))
+/// The upstream a commit is not pushed to yet, "origin/main".
+fn ahead_of(s: Screen, cm: &Commit) -> Option<String> {
+    s.unpushed.with(|u| {
+        u.as_ref()
+            .filter(|u| u.shas.contains(&cm.sha))
+            .map(|u| u.upstream.clone())
+    })
 }
 
-fn first_name(name: &str) -> String {
-    name.split([' ', ',']).next().unwrap_or(name).to_owned()
+fn calm(s: &str, color: u32) -> View {
+    view().p(px(14.0)).child(label(s.to_owned(), 12.0, color))
 }
 
 fn commit_row(
@@ -1414,13 +1444,19 @@ fn commit_row(
     pictures: crate::widgets::Pictures,
     host: Option<&str>,
     cm: &Commit,
+    ahead: Option<String>,
+    age_w: f32,
 ) -> View {
     let sha = cm.sha.clone();
     let on = Item::Commit(cm.sha.clone());
     let kind = cm.kind.clone().unwrap_or_default();
     let merge = cm.is_merge;
-    let name = cm.authors.first().cloned().unwrap_or_default();
-    let email = cm.emails.first().cloned().unwrap_or_default();
+    let authors = &cm.authors[..cm.authors.len().min(3)];
+    let hovered = signal(false);
+    let picked = {
+        let on = on.clone();
+        move || s.shown.with(|i| i.as_ref() == Some(&on))
+    };
     view()
         .h(px(26.0))
         .flex_row()
@@ -1430,6 +1466,8 @@ fn commit_row(
         .border_b_1()
         .border_color(white_a(0.04))
         .cursor(Cursor::Pointer)
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .selected_bg(
             move || {
                 (s.shown.with(|i| i.as_ref() == Some(&on)))
@@ -1439,12 +1477,12 @@ fn commit_row(
         )
         .on_press(move || pick_item(s, Item::Commit(sha.clone())))
         // Merges are grey and quiet, so the eye skips them.
+        // Right-aligned, so the gap to the subject is the same for "ci" and "chore".
         .child(if merge {
-            label("merge", 11.0, DIM).w(px(40.0)).flex_none()
+            label("merge", 11.0, DIM).flex_none()
         } else {
             label(short_type(&kind), 11.0, tag_color(&kind))
                 .font_weight(FontWeight::SEMIBOLD)
-                .w(px(40.0))
                 .flex_none()
         })
         .child(
@@ -1458,21 +1496,37 @@ fn commit_row(
                 .flex_1()
                 .min_w(px(0.0)),
         )
+        // Faces only: names are long on forges, and the tooltip has them.
         .child(
             view()
-                .flex_row()
                 .flex_none()
-                .items_center()
-                .gap(px(5.0))
-                .child(avatar(pictures, host, &name, &email, 16.0))
-                .child(label(first_name(&name), 12.0, DIM)),
+                .flex_row()
+                .tooltip(tip(cm.authors.join(", ")))
+                // Quiet until the row is hovered or picked: a column of photos is loud.
+                .opacity(move || {
+                    if hovered.get() || picked() {
+                        1.0_f32
+                    } else {
+                        0.5
+                    }
+                })
+                .child(faces(pictures, host, authors, &cm.emails, 16.0)),
         )
         .child(
             label(ago_short(cm.time), 12.0, FAINT)
-                .w(px(28.0))
+                .w(px(age_w))
                 .flex_none()
                 .text_right(),
         )
+        // In the row's right margin, after the age, so no column moves for it.
+        .child(ahead.map(|upstream| {
+            icons::arrow_up(10.0, c(DIM))
+                .absolute()
+                .right(px(2.0))
+                .top(px(8.0))
+                .tooltip(tip(format!("Not pushed to {upstream}")))
+                .test_id("not-pushed")
+        }))
 }
 
 /// The middle of a long folder is cut: "packages/…/api/".
@@ -1639,6 +1693,7 @@ fn commit_detail(ctx: &Ctx, s: Screen, sha: &str) -> View {
                     host.as_deref(),
                     &cm.authors,
                     &cm.emails,
+                    18.0,
                 ))
                 .child(
                     label(cm.authors.join(", "), 12.0, MUTED)
@@ -2377,9 +2432,7 @@ mod tests {
     }
 
     #[test]
-    fn first_names_and_capitals() {
-        assert_eq!(first_name("Ann Author"), "Ann");
-        assert_eq!(first_name("Ann Author, Bea Builder"), "Ann");
+    fn capitals() {
         assert_eq!(capitalise("suggest products"), "Suggest products");
         assert_eq!(capitalise(""), "");
     }

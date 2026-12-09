@@ -848,6 +848,12 @@ pub fn load_commits(worktree: &Path, rev: Option<&str>) -> Result<Vec<Commit>, S
     gitublo_core::commits(worktree, rev, COMMIT_LIMIT).map_err(|e| e.to_string())
 }
 
+/// The commits of `rev` (or of HEAD's branch) its upstream does not have.
+#[must_use]
+pub fn load_unpushed(worktree: &Path, rev: Option<&str>) -> Option<gitublo_core::Unpushed> {
+    gitublo_core::unpushed(worktree, rev, COMMIT_LIMIT)
+}
+
 /// Where `rev` left the default branch. None on the default branch.
 #[must_use]
 pub fn load_base(path: &Path, rev: &str) -> Option<BranchBase> {

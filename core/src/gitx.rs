@@ -7,7 +7,7 @@ use gix::bstr::ByteSlice;
 use gix::revision::walk::{CommitTimeOrder, Sorting};
 
 use crate::commits::{co_author_entries, parse_conventional};
-use crate::{Commit, Error};
+use crate::{Commit, Error, Unpushed};
 
 fn err(path: &Path, what: &str, e: impl std::fmt::Display) -> Error {
     Error::Git {
@@ -270,4 +270,42 @@ pub(crate) fn linked_worktrees(repo: &gix::Repository) -> Vec<PathBuf> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The commits of `rev` (a full branch ref, or HEAD's branch when None) that
+/// its upstream does not have. None when the branch has no upstream, or HEAD
+/// is detached.
+pub(crate) fn unpushed(path: &Path, rev: Option<&str>, limit: usize) -> Option<Unpushed> {
+    let repo = open(path).ok()?;
+    let name: gix::refs::FullName = match rev {
+        Some(r) => r.try_into().ok()?,
+        None => repo.head_name().ok()??,
+    };
+    let tracking = repo
+        .branch_remote_tracking_ref_name(name.as_ref(), gix::remote::Direction::Fetch)?
+        .ok()?;
+    let id = |n: &gix::refs::FullNameRef| {
+        repo.find_reference(n)
+            .ok()?
+            .peel_to_id()
+            .ok()
+            .map(gix::Id::detach)
+    };
+    let (tip, upstream) = (id(name.as_ref())?, id(tracking.as_ref())?);
+    let walk = repo
+        .rev_walk([tip])
+        .with_hidden([upstream])
+        .sorting(Sorting::ByCommitTime(CommitTimeOrder::NewestFirst))
+        .all()
+        .ok()?;
+    let shas = walk
+        .take(limit)
+        .filter_map(Result::ok)
+        .map(|info| info.id.to_string())
+        .collect();
+    let short = tracking.as_bstr().to_str_lossy();
+    Some(Unpushed {
+        upstream: short.trim_start_matches("refs/remotes/").to_owned(),
+        shas,
+    })
 }

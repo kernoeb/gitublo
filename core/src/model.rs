@@ -47,6 +47,16 @@ pub struct Sync {
     pub behind: u32,
 }
 
+/// The commits of a branch that its upstream does not have yet: not pushed,
+/// as far as the last fetch knows.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Unpushed {
+    /// The upstream's short name, "origin/main".
+    pub upstream: String,
+    /// Their shas, newest first.
+    pub shas: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Worktree {
     pub path: PathBuf,

@@ -117,6 +117,21 @@ fn ahead_and_behind_upstream() {
     assert_eq!(p.branch, "main");
     // A local path remote has no web page.
     assert_eq!(p.remote, None);
+
+    let local = commits(&a, None, 2).unwrap();
+    let not_pushed = unpushed(&a, None, 50).unwrap();
+    assert_eq!(not_pushed.upstream, "origin/main");
+    assert_eq!(
+        not_pushed.shas,
+        vec![local[0].sha.clone(), local[1].sha.clone()]
+    );
+    assert_eq!(unpushed(&a, Some("refs/heads/main"), 50), Some(not_pushed));
+    // A branch with no upstream has nothing to compare with.
+    git(&a, &["branch", "solo"]);
+    assert_eq!(unpushed(&a, Some("refs/heads/solo"), 50), None);
+    git(&a, &["pull", "-q", "--no-rebase", "--no-edit"]);
+    git(&a, &["push", "-q"]);
+    assert_eq!(unpushed(&a, None, 50).unwrap().shas, Vec::<String>::new());
 }
 
 #[test]

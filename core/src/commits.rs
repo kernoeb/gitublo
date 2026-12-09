@@ -115,6 +115,14 @@ pub fn commits(path: &Path, branch: Option<&str>, limit: usize) -> Result<Vec<Co
     Ok(list)
 }
 
+/// The commits of `branch` (a full ref like "refs/heads/main", or HEAD's
+/// branch when None) that its upstream does not have, as of the last fetch.
+/// None when there is no upstream or HEAD is detached.
+#[must_use]
+pub fn unpushed(path: &Path, branch: Option<&str>, limit: usize) -> Option<crate::Unpushed> {
+    crate::gitx::unpushed(path, branch, limit)
+}
+
 /// How far back the main history is read for people's full names.
 const NAME_DEPTH: usize = 2000;
 

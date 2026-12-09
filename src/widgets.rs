@@ -304,16 +304,24 @@ pub fn radio(on: impl Fn() -> bool + Copy + 'static) -> View {
 }
 
 /// Initials of each person on their colour, overlapping, or their pictures.
-pub fn faces(pictures: Pictures, host: Option<&str>, names: &[String], emails: &[String]) -> View {
+/// The first person, the author, is on top.
+pub fn faces(
+    pictures: Pictures,
+    host: Option<&str>,
+    names: &[String],
+    emails: &[String],
+    size: f32,
+) -> View {
     view()
         .flex_row()
         .flex_none()
         .child(names.iter().take(4).enumerate().map(|(i, name)| {
             let email = emails.get(i).map_or("", String::as_str);
-            avatar(pictures, host, name, email, 18.0)
+            avatar(pictures, host, name, email, size)
                 .border_1()
                 .border_color(c(BG))
-                .ml(px(if i == 0 { 0.0 } else { -6.0 }))
+                .ml(px(if i == 0 { 0.0 } else { -size / 3.0 }))
+                .z_index(4 - i32::try_from(i).unwrap_or(4))
         }))
 }
 
