@@ -55,6 +55,9 @@ git -C $r checkout -q main
 t="$(( NOW - 34 * 3600 )) +0100"
 GIT_AUTHOR_DATE="$t" GIT_COMMITTER_DATE="$t" git -C $r merge -q --no-ff -m "Merge branch 'feat/promo-banner'" feat/promo-banner
 git -C $r update-ref refs/remotes/origin/main main
+# Releases: an annotated tag on the merge, a lightweight one on an older fix.
+GIT_COMMITTER_DATE="$t" git -C $r tag -a v2.3.0 -m "Release 2.3.0" main
+git -C $r tag v2.2.1 main~2
 git -C $r worktree add -q "$D/work/shop-frontend.wt/promo-banner" feat/promo-banner
 git -C $r worktree add -q -b fix/coupon-rounding "$D/work/shop-frontend.wt/coupon-rounding"
 w=$D/work/shop-frontend.wt/coupon-rounding

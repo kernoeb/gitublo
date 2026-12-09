@@ -33,6 +33,17 @@ use crate::widgets::SelectableRow;
 use crate::widgets::{Badge, badge, faces, filter_field, key_cap, label, mono, section, tile, tip};
 use crate::{Ctx, Focus, Pane};
 
+type Tags = std::collections::HashMap<String, Vec<String>>;
+
+/// What the history marks on its commits.
+#[derive(Default, PartialEq)]
+struct Marks {
+    /// The commits of the row's branch that its upstream does not have.
+    unpushed: Option<Unpushed>,
+    /// The tag names of the tagged commits, by sha.
+    tags: Tags,
+}
+
 const MIDDLE_W: f32 = 330.0;
 const FILES_W: f32 = 280.0;
 /// The branch list shows about five rows, then scrolls.
@@ -204,8 +215,7 @@ pub(crate) struct Screen {
     current: Memo<Option<BranchRow>>,
     key: Memo<Option<LoadKey>>,
     commits: Signal<Load<Rc<Vec<Commit>>>>,
-    /// The commits of the row's branch that its upstream does not have.
-    unpushed: Signal<Option<Rc<Unpushed>>>,
+    marks: Signal<Rc<Marks>>,
     changes: Signal<Load<Rc<Files>>>,
     base: Signal<Load<Option<BranchBase>>>,
     /// The row the history, changes and base above were loaded for.
@@ -473,7 +483,7 @@ fn screen_state(ctx: &Ctx, id: &str) -> Screen {
         current,
         key,
         commits,
-        unpushed: signal(None),
+        marks: signal(Rc::default()),
         changes,
         base,
         loaded,
@@ -633,7 +643,7 @@ fn load_row(ctx: &Ctx, s: Screen, opened: std::time::Instant) {
                 batch(|| {
                     s.loaded.set(None);
                     s.commits.set(Load::Loading);
-                    s.unpushed.set(None);
+                    s.marks.set(Rc::default());
                     s.changes.set(Load::Loading);
                     s.base.set(Load::Loading);
                 });
@@ -656,19 +666,23 @@ fn load_row(ctx: &Ctx, s: Screen, opened: std::time::Instant) {
                     (None, _) => None,
                 };
                 if !worktree && rev.is_none() {
-                    return (Err(MISSING.to_owned()), None, None, None);
+                    return (Err(MISSING.to_owned()), None, Tags::default(), None, None);
                 }
                 let commits = data::load_commits(&folder, rev.as_deref());
                 let unpushed = data::load_unpushed(&folder, rev.as_deref());
+                let tags = commits
+                    .as_ref()
+                    .map(|list| data::load_tags(&folder, list))
+                    .unwrap_or_default();
                 let base = data::load_base(&folder, rev.as_deref().unwrap_or("HEAD"));
                 let changes = worktree.then(|| data::load_changes(&folder));
-                (commits, unpushed, base, changes)
+                (commits, unpushed, tags, base, changes)
             })
             .await;
             if latest.get() != current {
                 return;
             }
-            let Ok((commits, unpushed, base, changes)) = loaded else {
+            let Ok((commits, unpushed, tags, base, changes)) = loaded else {
                 return;
             };
             if let (Ok(list), Some(remote)) = (&commits, &remote) {
@@ -687,7 +701,7 @@ fn load_row(ctx: &Ctx, s: Screen, opened: std::time::Instant) {
                     Ok(c) => Load::Ready(Rc::new(c)),
                     Err(e) => Load::Failed(e),
                 });
-                s.unpushed.set(unpushed.map(Rc::new));
+                s.marks.set(Rc::new(Marks { unpushed, tags }));
                 s.base.set(Load::Ready(base));
                 s.changes.set(match changes {
                     Some(Ok(c)) => Load::Ready(Rc::new(c)),
@@ -1356,6 +1370,32 @@ fn age_width(all: &[Commit], rows: &[HistoryRow]) -> f32 {
         .ceil()
 }
 
+/// The widths of the history's right-hand columns, the same on every row.
+#[derive(Clone, Copy)]
+struct Widths {
+    faces: f32,
+    age: f32,
+}
+
+/// The faces column fits the row with the most authors, up to 3, so the tag
+/// before it always ends at the same place.
+fn faces_width(all: &[Commit], rows: &[HistoryRow]) -> f32 {
+    let most = rows
+        .iter()
+        .map(|r| all[r.commit].authors.len())
+        .max()
+        .unwrap_or(1);
+    let more = match most {
+        0 | 1 => 0.0,
+        2 => 1.0,
+        _ => 2.0,
+    };
+    FACE + more * (FACE - FACE / 3.0)
+}
+
+/// The size of the faces in a history row.
+const FACE: f32 = 16.0;
+
 /// A history row: a commit, with its day heading when it starts a day.
 struct HistoryRow {
     day: Option<String>,
@@ -1388,7 +1428,10 @@ fn history(ctx: &Ctx, s: Screen) -> View {
                 commit: i,
             });
         }
-        let age_w = age_width(&all, &rows);
+        let widths = Widths {
+            faces: faces_width(&all, &rows),
+            age: age_width(&all, &rows),
+        };
         let rows = Rc::new(rows);
         let host = s.host.get();
         let host = Rc::new(host);
@@ -1398,6 +1441,7 @@ fn history(ctx: &Ctx, s: Screen) -> View {
                 dynamic(move || {
                     let row = rows.get(at.index())?;
                     let cm = &all[row.commit];
+                    let tags = s.marks.with(|m| m.tags.get(&cm.sha).cloned());
                     Some(
                         view()
                             .child(row.day.clone().map(|day| {
@@ -1413,7 +1457,8 @@ fn history(ctx: &Ctx, s: Screen) -> View {
                                 host.as_deref(),
                                 cm,
                                 ahead_of(s, cm),
-                                age_w,
+                                tags.as_deref(),
+                                widths,
                             )),
                     )
                 })
@@ -1428,8 +1473,9 @@ fn history(ctx: &Ctx, s: Screen) -> View {
 
 /// The upstream a commit is not pushed to yet, "origin/main".
 fn ahead_of(s: Screen, cm: &Commit) -> Option<String> {
-    s.unpushed.with(|u| {
-        u.as_ref()
+    s.marks.with(|m| {
+        m.unpushed
+            .as_ref()
             .filter(|u| u.shas.contains(&cm.sha))
             .map(|u| u.upstream.clone())
     })
@@ -1445,7 +1491,8 @@ fn commit_row(
     host: Option<&str>,
     cm: &Commit,
     ahead: Option<String>,
-    age_w: f32,
+    tags: Option<&[String]>,
+    widths: Widths,
 ) -> View {
     let sha = cm.sha.clone();
     let on = Item::Commit(cm.sha.clone());
@@ -1496,11 +1543,20 @@ fn commit_row(
                 .flex_1()
                 .min_w(px(0.0)),
         )
+        // Right-aligned against the faces, so every tag ends at the same place.
+        .child(tags.map(|names| {
+            tag_mark(&short_tags(names), 160.0)
+                .flex_none()
+                .tooltip(tip(names.join(", ")))
+                .test_id("commit-tag")
+        }))
         // Faces only: names are long on forges, and the tooltip has them.
         .child(
             view()
+                .w(px(widths.faces))
                 .flex_none()
                 .flex_row()
+                .justify_end()
                 .tooltip(tip(cm.authors.join(", ")))
                 // Quiet until the row is hovered or picked: a column of photos is loud.
                 .opacity(move || {
@@ -1510,11 +1566,11 @@ fn commit_row(
                         0.5
                     }
                 })
-                .child(faces(pictures, host, authors, &cm.emails, 16.0)),
+                .child(faces(pictures, host, authors, &cm.emails, FACE)),
         )
         .child(
             label(ago_short(cm.time), 12.0, FAINT)
-                .w(px(age_w))
+                .w(px(widths.age))
                 .flex_none()
                 .text_right(),
         )
@@ -1527,6 +1583,31 @@ fn commit_row(
                 .tooltip(tip(format!("Not pushed to {upstream}")))
                 .test_id("not-pushed")
         }))
+}
+
+/// All the tags when they are short together, else the first and a count.
+fn short_tags(names: &[String]) -> String {
+    let all = names.join(", ");
+    match names {
+        [first, rest @ ..] if !rest.is_empty() && all.chars().count() > 24 => {
+            format!("{first} +{}", rest.len())
+        }
+        _ => all,
+    }
+}
+
+/// A tag icon and the tag's name, in quiet grey.
+fn tag_mark(text: &str, max_w: f32) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(3.0))
+        .child(icons::tag(10.0, c(FAINT)).flex_none())
+        .child(
+            label(text.to_owned(), 11.0, DIM)
+                .truncate()
+                .max_w(px(max_w)),
+        )
 }
 
 /// The middle of a long folder is cut: "packages/…/api/".
@@ -1643,6 +1724,7 @@ fn commit_detail(ctx: &Ctx, s: Screen, sha: &str) -> View {
         _ => String::new(),
     };
     let kind = cm.kind.clone();
+    let tags = s.marks.with(|m| m.tags.get(&cm.sha).cloned());
     view()
         .flex_none()
         .pt(px(14.0))
@@ -1712,6 +1794,15 @@ fn commit_detail(ctx: &Ctx, s: Screen, sha: &str) -> View {
                 .child(mono(cm.short_sha.clone(), 11.0, FAINT).selectable(true))
                 .child(label(totals, 11.0, DIM)),
         )
+        .child(tags.map(|names| detail_tags(&names)))
+}
+
+/// Every tag of the commit, on a line of its own under the date.
+fn detail_tags(names: &[String]) -> View {
+    let all = names.join(", ");
+    tag_mark(&all, 230.0)
+        .tooltip(tip(all))
+        .test_id("detail-tags")
 }
 
 /// The message as paragraphs: lines git wrapped are joined again, list

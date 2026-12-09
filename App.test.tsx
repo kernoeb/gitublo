@@ -280,3 +280,17 @@ test("a changed image shows in 2-up, swipe and onion skin", async () => {
   await app.press("id:image-mode-2-up");
   await app.waitUntil(() => !app.shows("id:image-slider"), { timeout: 5000 });
 });
+
+// Only with the demo's shop-frontend open: v2.3.0 is annotated, v2.2.1 lightweight.
+test("tagged commits show their tags in the history and the details", async () => {
+  const app = await open(".", { width: 1440, height: 900, platform: "macos" });
+  if (firstRun(app.texts())) return;
+  await app.waitUntil(() => loaded(app.texts()), { timeout: 30000 });
+  if (!app.texts().includes("~/code/work/shop-frontend")) return;
+  await app.waitFor("text:v2.3.0", { timeout: 10000 });
+  expect(app.texts()).toContain("v2.2.1");
+  expect(app.shows("id:detail-tags")).toBe(false);
+  await app.press("text:show the card brand");
+  await app.waitFor("id:detail-tags");
+  expect(app.texts().filter((t) => t === "v2.2.1").length).toBe(2);
+});

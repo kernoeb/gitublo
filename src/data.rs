@@ -991,6 +991,12 @@ pub fn load_unpushed(worktree: &Path, rev: Option<&str>) -> Option<gitublo_core:
     gitublo_core::unpushed(worktree, rev, COMMIT_LIMIT)
 }
 
+/// The tag names of the tagged commits in `commits`, by sha.
+#[must_use]
+pub fn load_tags(worktree: &Path, commits: &[Commit]) -> HashMap<String, Vec<String>> {
+    gitublo_core::tags(worktree, commits)
+}
+
 /// Where `rev` left the default branch. None on the default branch.
 #[must_use]
 pub fn load_base(path: &Path, rev: &str) -> Option<BranchBase> {
