@@ -123,6 +123,14 @@ pub fn unpushed(path: &Path, branch: Option<&str>, limit: usize) -> Option<crate
     crate::gitx::unpushed(path, branch, limit)
 }
 
+/// The tag names of each of `commits` that has a tag, by sha. Tags on other
+/// commits are left out.
+#[must_use]
+pub fn tags(path: &Path, commits: &[Commit]) -> std::collections::HashMap<String, Vec<String>> {
+    let shas: std::collections::HashSet<&str> = commits.iter().map(|c| c.sha.as_str()).collect();
+    crate::gitx::tags(path, &shas)
+}
+
 /// How far back the main history is read for people's full names.
 const NAME_DEPTH: usize = 2000;
 

@@ -535,3 +535,33 @@ fn old_and_new_versions_of_images() {
     assert_eq!((pic.width, pic.height), (6, 3));
     assert_eq!(&pic.pixels[..4], &[20, 0, 0, 255]);
 }
+
+#[test]
+fn tags_by_commit() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(&t.path().join("r"));
+    commit(&repo, "a.txt", "a\n", "chore: init");
+    git(&repo, &["tag", "v1.0.0"]);
+    let first = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    commit(&repo, "b.txt", "b\n", "feat: b");
+    git(&repo, &["tag", "-a", "v1.1.0", "-m", "Release 1.1.0"]);
+    git(&repo, &["tag", "stable"]);
+    let second = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    commit(&repo, "c.txt", "c\n", "fix: c");
+    git(&repo, &["switch", "-q", "-c", "side", "HEAD~1"]);
+    commit(&repo, "d.txt", "d\n", "feat: d");
+    git(&repo, &["tag", "v9.9.9"]);
+    let side = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    let before = snapshot(&repo.join(".git"));
+
+    let list = commits(&repo, Some("main"), 50).unwrap();
+    let found = tags(&repo, &list);
+    assert_eq!(found.get(&first), Some(&vec!["v1.0.0".to_owned()]));
+    assert_eq!(
+        found.get(&second),
+        Some(&vec!["stable".to_owned(), "v1.1.0".to_owned()])
+    );
+    assert_eq!(found.len(), 2);
+    assert!(!found.contains_key(&side));
+    assert_eq!(snapshot(&repo.join(".git")), before);
+}

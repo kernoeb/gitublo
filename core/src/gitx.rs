@@ -1,6 +1,7 @@
 //! Reads refs, commits and config in-process with gix. Opening a repository and walking
 //! a few hundred commits costs about 2 ms, against 30 ms or more for the same `git` calls.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gix::bstr::ByteSlice;
@@ -184,6 +185,29 @@ pub(crate) fn latest_tag(repo: &gix::Repository) -> (Option<String>, u32) {
         ),
         _ => (None, 0),
     }
+}
+
+/// Tag names by the sha of the commit they mark, for the commits in `shas` only.
+/// Annotated tags are peeled to their commit; names are sorted.
+pub(crate) fn tags(path: &Path, shas: &HashSet<&str>) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    let Ok(repo) = open(path) else { return out };
+    let Ok(refs) = repo.references() else {
+        return out;
+    };
+    let Ok(all) = refs.tags() else { return out };
+    for mut r in all.flatten() {
+        let Ok(id) = r.peel_to_id() else { continue };
+        let sha = id.to_string();
+        if shas.contains(&sha.as_str()) {
+            let name = r.name().shorten().to_str_lossy().into_owned();
+            out.entry(sha).or_default().push(name);
+        }
+    }
+    for names in out.values_mut() {
+        names.sort();
+    }
+    out
 }
 
 pub(crate) fn origin_url(repo: &gix::Repository) -> Option<String> {

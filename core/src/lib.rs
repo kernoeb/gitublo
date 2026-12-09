@@ -28,7 +28,7 @@ pub use avatar::{
 };
 pub use bigfile::{BigFile, MAX_LINE_BYTES};
 pub use commits::{
-    Conventional, co_author_entries, co_authors, commits, parse_conventional, unpushed,
+    Conventional, co_author_entries, co_authors, commits, parse_conventional, tags, unpushed,
 };
 pub use diff::{
     branch_base, branch_ref, commit_diff, commit_files, range_diff, range_files, split_patch,
