@@ -393,7 +393,7 @@ jobs:
           LINUX: ${{ needs.linux.outputs.update }}
         run: |
           if ! gh release view "$TAG" > /dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag --notes-file CHANGES.md --title "$TAG"
+            gh release create "$TAG" --verify-tag --notes-file CHANGES.md --title "Gitublo ${TAG#v}"
           fi
           shopt -s nullglob
           extra=()
