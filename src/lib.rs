@@ -12,6 +12,7 @@ mod image_diff;
 mod issue;
 mod json;
 mod keys;
+mod launch;
 mod merge_requests;
 mod mr_panel;
 mod nav;
@@ -431,7 +432,7 @@ impl Ctx {
                 if let Some(name) = name {
                     let found = ctx.projects.with_untracked(|ps| {
                         ps.iter()
-                            .find(|p| name.is_empty() || p.name == name)
+                            .find(|p| name.is_empty() || p.name == name || p.id == name)
                             .map(|p| p.id.clone())
                     });
                     if found.is_some() {
@@ -529,6 +530,7 @@ pub fn App() -> impl IntoElement {
     nav::bind(&ctx);
     folders::run_jobs(&ctx, jobs_rx);
     add_sheet::find_suggestions(&ctx);
+    launch::listen(&ctx);
     {
         let (mrs, off) = (ctx.mrs, ctx.forge_off);
         let ctx = ctx.clone();

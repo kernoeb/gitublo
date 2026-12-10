@@ -30,6 +30,12 @@ To see what Gitublo watches, open the settings menu. There you can choose how de
 
 To change the folders later, click the settings button at the bottom of the project list, then **Change folders…**.
 
+### Open a repository from a terminal
+
+On macOS, `open -a Gitublo .` opens the repository you are in, from any folder inside it. On Linux, run `Gitublo .`. If Gitublo is already open, it switches to that repository. A repository it did not show yet is added to the list.
+
+To make it one letter, add an alias to your shell. In fish or zsh: `alias g='open -a Gitublo .'`.
+
 ## Merge requests and pipelines
 
 Gitublo reads the open merge requests of GitLab projects and the open pull requests of GitHub projects. It calls the GitLab and GitHub APIs directly, with a token for each server. See [Tokens](#tokens).
@@ -119,7 +125,7 @@ Gitublo keeps its settings in `~/.config/gitublo/config.json` (or `$XDG_CONFIG_H
 | Key | What it does |
 |---|---|
 | `roots` | Folders to search for repositories. `~` means your home folder. Each folder can have its own `depth`. A plain path, such as `"~/code"`, also works: older versions wrote that form. |
-| `projects` | Repositories added one by one: dropped on the window, or added as recent. |
+| `projects` | Repositories added one by one: dropped on the window, opened from a terminal, or added as recent. |
 | `depth` | How many folders down the search goes, for folders without their own. Default: 3. 1 looks only in the folder's direct subfolders. |
 | `gitlab_hosts` | Self-hosted GitLab servers, by host name. A host with "gitlab" in its name is found without this. |
 | `github_hosts` | GitHub Enterprise servers, by host name. A host with "github" in its name is found without this. |

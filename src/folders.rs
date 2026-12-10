@@ -62,11 +62,15 @@ async fn add_now(ctx: &Ctx, roots: Vec<PathBuf>, repos: Vec<PathBuf>) {
     }
     let mut show = None;
     let mut fresh_repos = Vec::new();
+    let scanning = !ctx.progress.with_untracked(|p| p.done);
     for repo in repos {
         let repo = canonical(&repo);
         let id = repo.to_string_lossy().into_owned();
         if ctx.project(&id).is_some() {
             show = Some(id);
+        } else if scanning && crate::adding::under_root(ctx, &repo) {
+            // The running scan will list it: open it then, without adding it.
+            *ctx.start_on.borrow_mut() = Some(id);
         } else if !fresh_repos.contains(&repo) {
             fresh_repos.push(repo);
         }

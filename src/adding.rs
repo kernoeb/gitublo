@@ -55,6 +55,14 @@ pub fn classify(path: &Path, depth: usize) -> Found {
         let root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         return Found::Root(root);
     }
+    // A folder inside a repository, as `git` itself finds it.
+    if let Some(main) = path
+        .ancestors()
+        .skip(1)
+        .find_map(gitublo_core::repository_of)
+    {
+        return Found::Project(main);
+    }
     let name = path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -100,11 +108,14 @@ pub fn dropped(ctx: &Ctx, uris: &[String]) {
 /// would find it again: the only ones "Remove from Gitublo" applies to.
 #[must_use]
 pub fn removable(ctx: &Ctx, path: &Path) -> bool {
-    let (added, depth) = ctx.prefs.with_untracked(|p| (p.is_added(path), p.depth));
-    if !added {
-        return false;
-    }
-    !ctx.roots.with_untracked(|roots| {
+    ctx.prefs.with_untracked(|p| p.is_added(path)) && !under_root(ctx, path)
+}
+
+/// Whether a scan of the search folders finds the repository at `path`.
+#[must_use]
+pub fn under_root(ctx: &Ctx, path: &Path) -> bool {
+    let depth = ctx.prefs.with_untracked(|p| p.depth);
+    ctx.roots.with_untracked(|roots| {
         roots.iter().any(|r| {
             let canonical = crate::folders::canonical(&r.path);
             Root::reaches(&canonical, r.depth_or(depth), path)
@@ -162,6 +173,9 @@ mod tests {
         let holder = repo.parent().unwrap().to_path_buf();
         assert_eq!(classify(&holder, 3), Found::Root(holder.clone()));
         assert_eq!(classify(&holder, 0), Found::Nothing("holder".into()));
+        let inside = repo.join("src").join("ui");
+        std::fs::create_dir_all(&inside).unwrap();
+        assert_eq!(classify(&inside, 3), Found::Project(repo.clone()));
         assert_eq!(classify(&empty, 3), Found::Nothing("empty".into()));
         std::fs::remove_dir_all(&base).unwrap();
     }

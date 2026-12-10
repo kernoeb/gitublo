@@ -12,6 +12,18 @@
     "linux": "assets/icon.png",
     "windows": "assets/icon.png"
   },
+  "singleInstance": true,
+  "fileTypes": [
+    {
+      "name": "Folder",
+      "contentTypes": [
+        "public.folder"
+      ],
+      "mimeTypes": [
+        "inode/directory"
+      ]
+    }
+  ],
   "updater": {
     "github": "kernoeb/gitublo",
     "publicKey": "rlkbvRZAn/iHziWQlJvX3yEkdMbLoIBQN4zG34vxZEY="
