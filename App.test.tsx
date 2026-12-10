@@ -155,7 +155,7 @@ const background = (app: App, selector: string) => app.viewStyle(selector)?.back
 
 // A row's colour after a key: the pane may redraw a frame later, or once the
 // worktree status has loaded.
-const settles = async (app: App, selector: string, want: string | undefined) => {
+const settles = async (app: App, selector: string, want: string | null | undefined) => {
   await app.waitUntil(() => background(app, selector) === want, { timeout: 3000 }).catch(() => {});
   expect(background(app, selector)).toBe(want);
 };
