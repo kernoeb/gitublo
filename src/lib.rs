@@ -607,7 +607,16 @@ pub fn App() -> impl IntoElement {
         let on_drop = ctx.clone();
         view()
             .flex_1()
-            .bg(c(BG))
+            // Glass: the window's ground is a blur of what is behind it, under a
+            // wash of the sidebar's colour. The panes paint their own.
+            .bg(move || {
+                if style::glass(prefs) {
+                    ca(style::CHROME, 0.8)
+                } else {
+                    c(BG)
+                }
+            })
+            .macos_backdrop(move || style::glass(prefs).then(style::glass_backdrop))
             .text_color(c(FG))
             .on_file_drag_enter(move || dragging.set(true))
             .on_file_drag_leave(move || dragging.set(false))
@@ -649,6 +658,9 @@ pub fn App() -> impl IntoElement {
     bar.controls_offset = Some(point(Points(CONTROLS_X), Points(CONTROLS_Y)));
     let mut attributes = WindowAttributes::default();
     attributes.title_bar = Some(bar);
+    // Always see-through on macOS, so the Glass setting applies without
+    // opening the window again. Without Glass the ground is opaque.
+    attributes.transparent = Some(cfg!(target_os = "macos"));
     // On macOS the app stays in the Dock when its window closes, so a Dock
     // click must open the window again. The scan and watcher keep running.
     let shown = signal(true);
@@ -749,6 +761,7 @@ fn nothing_open(ctx: &Ctx) -> View {
                 .items_center()
                 .justify_center()
                 .pb(px(44.0))
+                .bg(c(BG))
                 .child(
                     text(move || {
                         if !progress.get().loaded {

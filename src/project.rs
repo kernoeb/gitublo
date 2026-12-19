@@ -25,9 +25,9 @@ use crate::merge_requests::open_in_browser;
 use crate::nav::Move;
 use crate::sidebar::{file_manager, show_folder};
 use crate::style::{
-    ACCENT, AMBER, DIM, FAINT, FG, FG2, FG3, GREEN, GREY, LINK, MONO, MUTED, RED, ago_short, c, ca,
-    changed, date_time, day_label, format_size, hairline, plural, selection, short_type, tag_color,
-    tilde, white_a,
+    ACCENT, AMBER, BG, DIM, FAINT, FG, FG2, FG3, GREEN, GREY, LINK, MONO, MUTED, RED, ago_short, c,
+    ca, changed, date_time, day_label, format_size, hairline, plural, selection, short_type,
+    tag_color, tilde, white_a,
 };
 use crate::widgets::SelectableRow;
 use crate::widgets::{Badge, badge, faces, filter_field, key_cap, label, mono, section, tile, tip};
@@ -399,6 +399,8 @@ pub fn project_screen(ctx: &Ctx, id: &str) -> View {
                         .flex_1()
                         .flex_row()
                         .min_h(px(0.0))
+                        // Opaque under Glass too: code and lists stay sharp.
+                        .bg(c(BG))
                         .child(middle(&ctx, s))
                         .child(files_column(&ctx, s))
                         .child(diff_column(&ctx, s)),

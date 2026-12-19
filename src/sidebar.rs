@@ -12,8 +12,8 @@ use crate::data::{Prefs, default_category};
 use crate::icons;
 use crate::nav::Move;
 use crate::style::{
-    ACCENT, CHROME, DIM, FAINT, FG, FG3, FIELD, GREEN, GREY, LINK, c, changed, hairline, plural,
-    selection, white_a,
+    ACCENT, CHROME, DIM, FAINT, FG, FG3, FIELD, GREEN, GREY, LINK, c, changed, glass, hairline,
+    plural, selection, white_a,
 };
 use crate::update::State;
 use crate::widgets::SelectableRow;
@@ -149,6 +149,7 @@ fn folded(prefs: &Prefs, group: &str) -> bool {
 
 pub fn sidebar(ctx: &Ctx) -> View {
     let palette = ctx.palette;
+    let prefs = ctx.prefs;
     // Follows the list's offset on the UI thread: the divider under the tabs
     // fades in as soon as the list slides under them.
     let offset = animated_value(0.0);
@@ -156,7 +157,14 @@ pub fn sidebar(ctx: &Ctx) -> View {
     view()
         .w(px(WIDTH))
         .flex_none()
-        .bg(c(CHROME))
+        // With Glass the sidebar is the window's ground: it paints nothing.
+        .bg(move || {
+            if glass(prefs) {
+                white_a(0.0)
+            } else {
+                c(CHROME)
+            }
+        })
         .border_r_1()
         .border_color(hairline())
         .child(view().h(px(44.0)).flex_none().window_drag(true))
@@ -517,8 +525,7 @@ fn update_actions(ctx: &Ctx) -> AnyElement {
 fn settings_menu(ctx: &Ctx) {
     let sheets = ctx.sheets;
     let help = ctx.help;
-    // The items act themselves; the answer only says when the menu closed.
-    drop(popup_menu(vec![
+    let mut items = vec![
         MenuItem::new("Folders and repositories…")
             .on_select(move || sheets.open(crate::add_sheet::Sheet::Watched)),
         MenuItem::new("Open the config file").on_select(|| {
@@ -533,10 +540,23 @@ fn settings_menu(ctx: &Ctx) {
             });
         }),
         MenuItem::separator(),
+    ];
+    if cfg!(target_os = "macos") {
+        let glass = ctx.prefs.with_untracked(|p| p.glass);
+        let ctx = ctx.clone();
+        items.push(
+            MenuItem::new("Glass")
+                .checked(glass)
+                .on_select(move || ctx.edit_prefs(|p| p.glass = !p.glass)),
+        );
+    }
+    items.push(
         MenuItem::new("Keyboard shortcuts")
             .shortcut("mod+/")
             .on_select(move || help.set(true)),
-    ]));
+    );
+    // The items act themselves; the answer only says when the menu closed.
+    drop(popup_menu(items));
 }
 
 /// "Show in Finder" on macOS; "Show in Files" elsewhere.

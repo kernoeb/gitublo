@@ -255,3 +255,21 @@ pub fn format_size(bytes: u64) -> String {
 pub fn changed(s: &gitublo_core::ChangeSummary) -> u32 {
     s.files.saturating_add(s.untracked)
 }
+
+/// Whether the window shows Glass now: the setting is on and the window is
+/// active. An inactive window is opaque, as Finder's is. macOS only: GTK has
+/// no blur of what is behind a window.
+pub fn glass(prefs: Signal<crate::data::Prefs>) -> bool {
+    cfg!(target_os = "macos")
+        && prefs.with(|p| p.glass)
+        && nsh_core::element::desktop::window_state().is_none_or(|w| w.focused)
+}
+
+/// The blur of what is behind the window that Glass shows through.
+pub fn glass_backdrop() -> MacOsBackdrop {
+    let mut b = MacOsBackdrop::default();
+    b.material = MacOsBackdropMaterial::UnderWindowBackground;
+    b.blending = MacOsBackdropBlending::BehindWindow;
+    b.state = MacOsBackdropState::Active;
+    b
+}

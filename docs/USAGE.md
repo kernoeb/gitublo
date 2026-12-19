@@ -118,7 +118,8 @@ Gitublo keeps its settings in `~/.config/gitublo/config.json` (or `$XDG_CONFIG_H
   "issue_url": "https://issues.example.com/browse/{key}",
   "gravatar": false,
   "github_by_email": false,
-  "updates": true
+  "updates": true,
+  "glass": false
 }
 ```
 
@@ -136,6 +137,7 @@ Gitublo keeps its settings in `~/.config/gitublo/config.json` (or `$XDG_CONFIG_H
 | `gravatar` | Look for profile pictures on Gravatar when the project's server has none. Default: `false`. |
 | `github_by_email` | Look for everyone's profile picture on GitHub by email when the project's server has none. Default: `false`: only assistants and bots are looked up. github.com projects always do. |
 | `updates` | Check for a newer version of Gitublo at launch and every 6 hours. Default: `true`. See [Updates](#updates). |
+| `glass` | macOS only. While the window is active, the sidebar and the top bar show a blur of what is behind the window. The branches, history and diff stay opaque. **Glass** in the settings menu turns it on and off. Default: `false`. |
 | `issue_url` | Where an issue key such as `SHOP-142` opens, with `{key}` where the key goes. Without it, a link that holds the key in the merge request's description opens, else a `#123` opens that issue on GitLab or GitHub. |
 
 The app also keeps your choices in this file: the list mode, folded groups and the diff options.

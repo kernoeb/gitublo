@@ -1105,6 +1105,9 @@ pub struct Prefs {
     pub github_by_email: bool,
     /// Checks for a newer version of Gitublo at launch and every 6 hours.
     pub updates: bool,
+    /// macOS: the sidebar and the top bar show a blur of what is behind the
+    /// window while it is active.
+    pub glass: bool,
 }
 
 impl Default for Prefs {
@@ -1126,6 +1129,7 @@ impl Default for Prefs {
             gravatar: false,
             github_by_email: false,
             updates: true,
+            glass: false,
         }
     }
 }
@@ -1412,6 +1416,9 @@ mod tests {
         let prefs: Prefs = serde_json::from_slice(old).unwrap();
         assert_eq!(prefs.roots, [] as [Root; 0]);
         assert_eq!(prefs.depth, DEPTH);
+        assert!(!prefs.glass);
+        let glass: Prefs = serde_json::from_slice(br#"{"glass":true}"#).unwrap();
+        assert!(glass.glass);
         assert_eq!(prefs.favourites, ["/r/a"]);
         assert_eq!(prefs.projects, [] as [PathBuf; 0]);
         let new = br#"{"roots":["~/code","/srv/git"],"depth":2,"gitlab_hosts":["code.acme.test"]}"#;
