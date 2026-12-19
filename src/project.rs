@@ -1436,7 +1436,7 @@ fn history(ctx: &Ctx, s: Screen) -> View {
         let host = s.host.get();
         let host = Rc::new(host);
         view().flex_1().min_h(px(0.0)).child(
-            virtual_list(rows.len(), move |at| {
+            list(rows.len(), move |at| {
                 let (rows, all, host) = (rows.clone(), all.clone(), host.clone());
                 dynamic(move || {
                     let row = rows.get(at.index())?;
@@ -1900,7 +1900,7 @@ fn file_list(s: Screen) -> View {
         let picked = Rc::new(picked);
         let count = picked.len();
         view().flex_1().min_h(px(0.0)).child(
-            virtual_list(count, move |at| {
+            list(count, move |at| {
                 let (files, picked) = (files.clone(), picked.clone());
                 dynamic(move || {
                     let f = files.files.get(*picked.get(at.index())?)?;
@@ -2108,39 +2108,43 @@ fn diff_column(ctx: &Ctx, s: Screen) -> View {
             None => (String::new(), f.path.clone()),
         };
         Some(
+            // One row with no box around the path: a box would shrink below the
+            // name, and the counts would then sit on top of it.
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(10.0))
                 .flex_1()
                 .min_w(px(0.0))
+                .overflow_hidden()
                 .tooltip(tip(f.path.clone()))
+                .child(
+                    mono(dir, 12.0, FG)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0),
+                )
+                .child(
+                    mono(name, 12.0, FG)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .min_w(px(0.0))
+                        .flex_shrink(0.001),
+                )
                 .child(
                     view()
                         .flex_row()
-                        .min_w(px(0.0))
-                        .flex_shrink(1.0)
+                        .flex_none()
+                        .gap(px(10.0))
+                        .ml(px(10.0))
                         .child(
-                            mono(dir, 12.0, FG)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .truncate()
-                                .min_w(px(0.0))
-                                .flex_shrink(1.0),
+                            (f.added > 0)
+                                .then(|| label(format!("+{}", f.added), 12.0, GREEN).flex_none()),
                         )
                         .child(
-                            mono(name, 12.0, FG)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .truncate()
-                                .min_w(px(0.0))
-                                .flex_shrink(0.001),
+                            (f.deleted > 0)
+                                .then(|| label(format!("−{}", f.deleted), 12.0, RED).flex_none()),
                         ),
-                )
-                .child(
-                    (f.added > 0).then(|| label(format!("+{}", f.added), 12.0, GREEN).flex_none()),
-                )
-                .child(
-                    (f.deleted > 0)
-                        .then(|| label(format!("−{}", f.deleted), 12.0, RED).flex_none()),
                 ),
         )
     });
@@ -2325,7 +2329,7 @@ fn big_view(big: Arc<Big>) -> View {
         format_size(big.size),
         plural(count, "line", "lines")
     );
-    let list = virtual_list(count, move |at| {
+    let list = list(count, move |at| {
         let big = big.clone();
         view()
             .h(px(18.0))

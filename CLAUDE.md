@@ -1,6 +1,6 @@
 # Gitublo
 
-A read-only Git dashboard for macOS and Linux. Rust 2024, Rust 1.97+, NSH 0.8.1. Licence: MIT OR Apache-2.0. User docs: [docs/USAGE.md](docs/USAGE.md).
+A read-only Git dashboard for macOS and Linux. Rust 2024, Rust 1.97+, NSH 0.10.1. Licence: MIT OR Apache-2.0. User docs: [docs/USAGE.md](docs/USAGE.md).
 
 ## Layout
 
@@ -47,7 +47,7 @@ nsh check
 nsh package --target macos    # or linux
 ```
 
-- Without `--sign`, the macOS app is ad hoc signed: its identity is the code hash, so macOS asks again for folder access after every build. Sign with an Apple Development identity: `nsh package --target macos --sign "Apple Development: <name> (<team id>)"`. List yours with `security find-identity -v -p codesigning`. The signed app's designated requirement is its bundle id plus the certificate, which stays the same across builds (`codesign -d -r- <app>`).
+- `nsh package --target macos` signs only with `--sign`: without it the app is unsigned and no update archive is written. `--sign -` signs ad hoc: the identity is then the code hash, so macOS asks again for folder access after every build. Sign with an Apple Development identity: `nsh package --target macos --sign "Apple Development: <name> (<team id>)"`. List yours with `security find-identity -v -p codesigning`. The signed app's designated requirement is its bundle id plus the certificate, which stays the same across builds (`codesign -d -r- <app>`).
 - `nsh package` builds its runner in a workspace of its own (`.nsh/rust`), so the root `[profile.release]` never reaches it. `.cargo/config.toml` holds the `runner` profile (`opt-level = "s"`, `strip = true`), and cargo reads it there.
 - Linux needs the development files of GTK 4.14+, Pango and WebKitGTK 6.0 (`libgtk-4-dev libpango1.0-dev libwebkitgtk-6.0-dev` on Ubuntu 24.04). `--format deb` also writes a Debian package.
 - CI: `.github/workflows/build.yml` checks and packages on every push and pull request, and runs `nsh test` headless on Linux (macOS arm64 on `macos-26`, Linux x86_64 on `ubuntu-24.04`). A `v*` tag or a published release attaches `Gitublo-<tag>-macos-arm64.zip`, `Gitublo-<tag>-linux-x86_64.tar.gz` and `gitublo-<tag>-amd64.deb`, with the version from the tag. CI signs the macOS app with a self-signed certificate (see below). It is not notarised, so users still remove the quarantine flag (`xattr -dr com.apple.quarantine`). Cut a release only when the user asks: `git tag v0.1.0 && git push origin v0.1.0`.
@@ -60,7 +60,7 @@ nsh package --target macos    # or linux
 CI signs with a self-signed code signing certificate, "Gitublo self-signed", valid until 2036. The app's designated requirement is then its bundle id plus that certificate, so macOS keeps folder access across updates. Gatekeeper does not trust it: it changes nothing for quarantine.
 - the `MACOS_CERT_P12` (base64 `.p12`) and `MACOS_CERT_PASSWORD` Actions secrets hold it. The maintainer's copy is `~/.config/gitublo-release/codesign.p12`, with `codesign.p12.password` and `codesign.cer.pem`. Never print them, log them or copy them into the repository.
 - the "Signing keychain" step imports it into a temporary keychain. `codesign` takes an untrusted certificate by its SHA-1 hash, not its name, so the step passes the hash to `nsh package --sign`.
-- without the secret, as in pull requests from forks, the step does nothing and the app is signed ad hoc.
+- without the secret, as in pull requests from forks, the step does nothing and the package step passes `--sign -`: the app is signed ad hoc.
 - if the key is lost or replaced, make a new certificate with the same name: installed apps ask for folder access once more, nothing else breaks.
 
 ## Releases and updates

@@ -12,12 +12,12 @@ rust-version = "1.97"
 members = [".", "core"]
 
 [dependencies]
-nsh-core = "0.8.1"
-nsh-icon = "0.2.4"
-nsh-icon-lucide = "0.2.4"
-nsh-updater = "0.8.1"
+nsh-core = "0.10.1"
+nsh-icon = "0.2.5"
+nsh-icon-lucide = "0.2.5"
+nsh-updater = "0.10.1"
 # DiffView needs the editor, and highlighting colours its code.
-nsh-base = { version = "0.8.1", default-features = false, features = ["editor", "highlight"] }
+nsh-base = { version = "0.10.1", default-features = false, features = ["editor", "highlight"] }
 env_logger = "0.11"
 gitublo-core = { path = "core" }
 log = "0.4.35"
@@ -27,13 +27,13 @@ tokio = { version = "1.54.1", features = ["sync"] }
 nucleo-matcher = "0.3.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.8.1", default-features = false, features = ["editor", "highlight", "svg"] }
+nsh-platform-linux = { version = "0.10.1", default-features = false, features = ["editor", "highlight", "svg"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "0.8.1", default-features = false, features = ["editor", "highlight", "svg"] }
+nsh-platform-macos = { version = "0.10.1", default-features = false, features = ["editor", "highlight", "svg"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.8.1", default-features = false, features = ["editor", "highlight", "svg"] }
+nsh-platform-windows = { version = "0.10.1", default-features = false, features = ["editor", "highlight", "svg"] }
 
 # Measured: "s" is 17% smaller than 3 with no slower diff; "z" is 38%
 # smaller but uses about 15% more CPU. No `panic = "abort"`: NSH catches
