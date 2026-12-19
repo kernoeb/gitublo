@@ -351,3 +351,54 @@ impl SelectableRow for View {
             })
     }
 }
+
+/// One choice of a [`segmented`] switch: its name, whether it is on, and
+/// what picking it does.
+pub struct Segment {
+    pub name: &'static str,
+    pub on: std::rc::Rc<dyn Fn() -> bool>,
+    pub pick: std::rc::Rc<dyn Fn()>,
+}
+
+/// Choices side by side in one box, the one on lit: "2-up | Swipe".
+/// Each test id is `id` then the name, in lower case with dashes.
+pub fn segmented(group: &'static str, id: &'static str, parts: Vec<Segment>) -> View {
+    let mut row = view()
+        .flex_row()
+        .flex_none()
+        .p(px(2.0))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(white_a(0.10))
+        .role(AccessibilityRole::Radiogroup)
+        .label(group);
+    for Segment { name, on, pick } in parts {
+        let lit = on.clone();
+        let colour = on.clone();
+        row = row.child(
+            view()
+                .h(px(22.0))
+                .px(px(9.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(5.0))
+                .bg(move || if lit() { white_a(0.12) } else { white_a(0.0) })
+                .cursor(Cursor::Pointer)
+                .role(AccessibilityRole::Radio)
+                .label(name)
+                .test_id(&format!("{id}{}", name.to_lowercase().replace(' ', "-")))
+                .on_press(move || {
+                    if !on() {
+                        pick();
+                    }
+                })
+                .child(
+                    text(name)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || c(if colour() { FG } else { DIM })),
+                ),
+        );
+    }
+    row
+}

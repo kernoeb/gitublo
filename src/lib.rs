@@ -13,6 +13,7 @@ mod issue;
 mod json;
 mod keys;
 mod launch;
+mod markdown;
 mod merge_requests;
 mod mr_panel;
 mod nav;

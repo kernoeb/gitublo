@@ -18,10 +18,20 @@ const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 /// Whether the image view can show the file at `path`, from its extension.
 #[must_use]
 pub fn is_image(path: &str) -> bool {
+    has_extension(path, EXTENSIONS)
+}
+
+/// Whether the file at `path` is Markdown, from its extension.
+#[must_use]
+pub fn is_markdown(path: &str) -> bool {
+    has_extension(path, &["md", "markdown"])
+}
+
+fn has_extension(path: &str, extensions: &[&str]) -> bool {
     Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+        .is_some_and(|e| extensions.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
 /// Which two versions of a file a diff compares.
@@ -64,6 +74,26 @@ pub fn image_pair(
     old_path: &str,
     new_path: &str,
 ) -> Result<ImagePair, Error> {
+    let (old, new) = pair(repo_path, versions, Some(old_path), new_path)?;
+    Ok(ImagePair { old, new })
+}
+
+/// The new version of the file at `path`, as `versions` compares it.
+///
+/// # Errors
+///
+/// When the repository, a commit or the file on disk cannot be read.
+pub fn new_version(repo_path: &Path, versions: Versions<'_>, path: &str) -> Result<Version, Error> {
+    pair(repo_path, versions, None, path).map(|(_, new)| new)
+}
+
+/// Both versions of a file; the old one only when `old_path` is given.
+fn pair(
+    repo_path: &Path,
+    versions: Versions<'_>,
+    old_path: Option<&str>,
+    new_path: &str,
+) -> Result<(Version, Version), Error> {
     let repo = gitx::open(repo_path)?;
     let err = |what: &str, e: &dyn std::fmt::Display| Error::Git {
         path: repo_path.to_path_buf(),
@@ -77,8 +107,8 @@ pub fn image_pair(
             .and_then(gix::Object::peel_to_commit)
             .map_err(|e| err("peel", &e))
     };
-    let blob_at = |c: Option<gix::Commit<'_>>, rel: &str| -> Result<Version, Error> {
-        let Some(c) = c else {
+    let blob_at = |c: Option<gix::Commit<'_>>, rel: Option<&str>| -> Result<Version, Error> {
+        let (Some(c), Some(rel)) = (c, rel) else {
             return Ok(Version::Missing);
         };
         let tree = c.tree().map_err(|e| err("tree", &e))?;
@@ -104,26 +134,32 @@ pub fn image_pair(
             None => Ok(None),
         }
     };
-    let (old, new) = match versions {
+    let new = Some(new_path);
+    match versions {
         Versions::Working => {
             // No HEAD yet: every file is new.
-            let head = repo.head_commit().ok();
-            (
+            let head = old_path.and_then(|_| repo.head_commit().ok());
+            Ok((
                 blob_at(head, old_path)?,
                 disk_version(&repo_path.join(new_path))?,
-            )
+            ))
         }
         Versions::Commit(sha) => {
             let c = commit(sha)?;
-            let parent = first_parent(&c)?;
-            (blob_at(parent, old_path)?, blob_at(Some(c), new_path)?)
+            let parent = match old_path {
+                Some(_) => first_parent(&c)?,
+                None => None,
+            };
+            Ok((blob_at(parent, old_path)?, blob_at(Some(c), new)?))
         }
-        Versions::Range { from, to } => (
-            blob_at(Some(commit(from)?), old_path)?,
-            blob_at(Some(commit(to)?), new_path)?,
-        ),
-    };
-    Ok(ImagePair { old, new })
+        Versions::Range { from, to } => {
+            let old = match old_path {
+                Some(_) => blob_at(Some(commit(from)?), old_path)?,
+                None => Version::Missing,
+            };
+            Ok((old, blob_at(Some(commit(to)?), new)?))
+        }
+    }
 }
 
 fn disk_version(file: &Path) -> Result<Version, Error> {
@@ -219,6 +255,14 @@ mod tests {
         assert!(is_image("photo.jpeg"));
         assert!(!is_image("icon.svg"));
         assert!(!is_image("png"));
+    }
+
+    #[test]
+    fn markdown_files_by_extension() {
+        assert!(is_markdown("docs/USAGE.md"));
+        assert!(is_markdown("README.MARKDOWN"));
+        assert!(!is_markdown("notes.mdx"));
+        assert!(!is_markdown("md"));
     }
 
     #[test]

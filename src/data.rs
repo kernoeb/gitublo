@@ -820,11 +820,24 @@ impl ImageDiff {
     }
 }
 
-/// Where the two versions of an image come from.
+/// Where the two versions of an image or a Markdown file come from.
 pub enum ImageFrom {
     Working,
     Commit(String),
     Range(BranchBase),
+}
+
+impl ImageFrom {
+    fn versions(&self) -> Versions<'_> {
+        match self {
+            ImageFrom::Working => Versions::Working,
+            ImageFrom::Commit(sha) => Versions::Commit(sha),
+            ImageFrom::Range(b) => Versions::Range {
+                from: &b.base,
+                to: &b.tip,
+            },
+        }
+    }
 }
 
 /// Reads and decodes both versions of the image at `new_path` (`old_path`
@@ -839,14 +852,7 @@ pub fn load_images(
     old_path: &str,
     new_path: &str,
 ) -> Result<Decodeds, String> {
-    let versions = match from {
-        ImageFrom::Working => Versions::Working,
-        ImageFrom::Commit(sha) => Versions::Commit(sha),
-        ImageFrom::Range(b) => Versions::Range {
-            from: &b.base,
-            to: &b.tip,
-        },
-    };
+    let versions = from.versions();
     let pair = gitublo_core::image_pair(folder, versions, old_path, new_path)
         .map_err(|e| e.to_string())?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -874,6 +880,29 @@ pub fn load_images(
         new: decode(pair.new),
         key,
     })
+}
+
+/// Above this size a Markdown file is not rendered: drawing it would freeze the app.
+const MARKDOWN_MAX: usize = 2 * 1024 * 1024;
+
+/// The text of the new version of the Markdown file at `path`.
+///
+/// # Errors
+///
+/// When the file cannot be read, is gone, or is too big to render.
+pub fn load_markdown(folder: &Path, from: &ImageFrom, path: &str) -> Result<String, String> {
+    match gitublo_core::new_version(folder, from.versions(), path).map_err(|e| e.to_string())? {
+        Version::Missing => Err("This file is gone".to_owned()),
+        Version::Bytes(b) if b.len() <= MARKDOWN_MAX => {
+            Ok(String::from_utf8_lossy(&b).into_owned())
+        }
+        Version::Bytes(b) => Err(too_big(b.len() as u64)),
+        Version::TooBig(size) => Err(too_big(size)),
+    }
+}
+
+fn too_big(size: u64) -> String {
+    format!("Too big to preview: {}", crate::style::format_size(size))
 }
 
 /// Above this size a patch is not split by file: it shows whole, as plain lines.
@@ -1019,6 +1048,8 @@ pub struct DiffPrefs {
     pub whole_file: bool,
     /// How a changed image shows.
     pub image_mode: ImageMode,
+    /// A Markdown file shows rendered, not as a diff.
+    pub markdown_preview: bool,
 }
 
 /// How a changed image shows: side by side, or one over the other.
@@ -1040,6 +1071,7 @@ impl Default for DiffPrefs {
             wrap: false,
             whole_file: false,
             image_mode: ImageMode::TwoUp,
+            markdown_preview: false,
         }
     }
 }
@@ -1514,6 +1546,7 @@ mod more_tests {
             wrap: true,
             whole_file: false,
             image_mode: ImageMode::Swipe,
+            markdown_preview: true,
         };
         assert_eq!(d.summary(), "Lines · side by side · wrapped");
         let prefs: Prefs = serde_json::from_slice(br#"{"diff":{"highlight":1}}"#).unwrap();

@@ -1,6 +1,7 @@
 //! A changed image in the diff pane: the old and new versions side by side
 //! ("2-up"), or one over the other with a slider ("Swipe", "Onion skin").
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use nsh_base::{SliderValue, slider};
@@ -10,7 +11,7 @@ use nsh_core::prelude::*;
 use crate::Ctx;
 use crate::data::{ImageDiff, ImageMode, Shot, Side};
 use crate::style::{DIM, FG, FG2, GREEN, RED, format_size, white_a};
-use crate::widgets::label;
+use crate::widgets::{Segment, label, segmented};
 
 const PAD: f32 = 20.0;
 const GAP: f32 = 24.0;
@@ -23,48 +24,24 @@ const SQUARE: u32 = 8;
 
 /// "2-up | Swipe | Onion skin", for an image with both versions.
 pub fn mode_switch(ctx: &Ctx) -> View {
-    let prefs = ctx.prefs;
     let part = |name: &'static str, mode: ImageMode| {
+        let prefs = ctx.prefs;
         let ctx = ctx.clone();
-        let on = move || prefs.with(|p| p.diff.image_mode == mode);
-        view()
-            .h(px(22.0))
-            .px(px(9.0))
-            .items_center()
-            .justify_center()
-            .rounded(px(5.0))
-            .bg(move || if on() { white_a(0.12) } else { white_a(0.0) })
-            .cursor(Cursor::Pointer)
-            .role(AccessibilityRole::Radio)
-            .label(name)
-            .test_id(&format!(
-                "image-mode-{}",
-                name.to_lowercase().replace(' ', "-")
-            ))
-            .on_press(move || {
-                if !on() {
-                    ctx.edit_prefs(|p| p.diff.image_mode = mode);
-                }
-            })
-            .child(
-                text(name)
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || crate::style::c(if on() { FG } else { DIM })),
-            )
+        Segment {
+            name,
+            on: Rc::new(move || prefs.with(|p| p.diff.image_mode == mode)),
+            pick: Rc::new(move || ctx.edit_prefs(|p| p.diff.image_mode = mode)),
+        }
     };
-    view()
-        .flex_row()
-        .flex_none()
-        .p(px(2.0))
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(white_a(0.10))
-        .role(AccessibilityRole::Radiogroup)
-        .label("How to compare the images")
-        .child(part("2-up", ImageMode::TwoUp))
-        .child(part("Swipe", ImageMode::Swipe))
-        .child(part("Onion skin", ImageMode::OnionSkin))
+    segmented(
+        "How to compare the images",
+        "image-mode-",
+        vec![
+            part("2-up", ImageMode::TwoUp),
+            part("Swipe", ImageMode::Swipe),
+            part("Onion skin", ImageMode::OnionSkin),
+        ],
+    )
 }
 
 /// The image view of one changed image.

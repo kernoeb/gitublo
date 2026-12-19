@@ -284,6 +284,25 @@ test("a changed image shows in 2-up, swipe and onion skin", async () => {
   await app.waitUntil(() => !app.shows("id:image-slider"), { timeout: 5000 });
 });
 
+// Only with the demo's shop-frontend, whose README changes in "explain the checkout flow".
+test("a Markdown file shows as a diff or rendered", async () => {
+  const app = await open(".", { width: 1440, height: 900, platform: "macos" });
+  if (firstRun(app.texts())) return;
+  await app.waitUntil(() => loaded(app.texts()), { timeout: 30000 });
+  if (!app.texts().includes("shop-frontend")) return;
+  await app.press("id:project-shop-frontend");
+  await app.waitFor("~/code/work/shop-frontend");
+  await app.type("id:commit-filter", "explain the checkout flow");
+  await app.press("text:explain the checkout flow >> nth=1");
+  await app.waitFor("id:markdown-mode-preview");
+  await app.press("id:markdown-mode-preview");
+  await app.waitFor("id:markdown-preview");
+  expect(app.shows("id:diff-options")).toBe(false);
+  await app.press("id:markdown-mode-diff");
+  await app.waitUntil(() => !app.shows("id:markdown-preview"), { timeout: 5000 });
+  expect(app.shows("id:diff-options")).toBe(true);
+});
+
 // Only with the demo's shop-frontend open: v2.3.0 is annotated, v2.2.1 lightweight.
 test("tagged commits show their tags in the history and the details", async () => {
   const app = await open(".", { width: 1440, height: 900, platform: "macos" });

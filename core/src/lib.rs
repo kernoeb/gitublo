@@ -43,6 +43,7 @@ pub use http::{Downloads, Http, api_url, is_loopback_http};
 pub use model::*;
 pub use picture::{
     ImagePair, MAX_IMAGE_BYTES, Picture, Version, Versions, decode_picture, image_pair, is_image,
+    is_markdown, new_version,
 };
 pub use project::{
     ACTIVITY_DAYS, display_name, folder_name, load_project, load_project_with, local_day,

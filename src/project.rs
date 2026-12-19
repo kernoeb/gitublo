@@ -2051,14 +2051,8 @@ fn load_image(
     current: u64,
     latest: Rc<Cell<u64>>,
 ) {
-    let from = match s.shown.get() {
-        Some(Item::Uncommitted) => data::ImageFrom::Working,
-        Some(Item::Commit(sha)) => data::ImageFrom::Commit(sha),
-        Some(Item::Whole) => match s.base.get() {
-            Load::Ready(Some(b)) => data::ImageFrom::Range(b),
-            _ => return,
-        },
-        None => return,
+    let Some(from) = versions_from(s) else {
+        return;
     };
     let Some(folder) = s.key.with(|k| k.as_ref().map(|k| k.folder.clone())) else {
         return;
@@ -2083,6 +2077,59 @@ fn load_image(
     });
 }
 
+/// Where the two versions of the shown item's files come from.
+fn versions_from(s: Screen) -> Option<data::ImageFrom> {
+    Some(match s.shown.get()? {
+        Item::Uncommitted => data::ImageFrom::Working,
+        Item::Commit(sha) => data::ImageFrom::Commit(sha),
+        Item::Whole => match s.base.get() {
+            Load::Ready(Some(b)) => data::ImageFrom::Range(b),
+            _ => return None,
+        },
+    })
+}
+
+/// The new version of the shown Markdown file, read only while `on`.
+fn markdown_text(s: Screen, on: Memo<bool>) -> Signal<Load<Arc<str>>> {
+    let out = signal(Load::<Arc<str>>::Loading);
+    let generation = Rc::new(Cell::new(0u64));
+    let last = Rc::new(std::cell::RefCell::new(None::<(Option<Item>, String)>));
+    effect(move || {
+        let current = generation.get() + 1;
+        generation.set(current);
+        if !on.get() {
+            *last.borrow_mut() = None;
+            return;
+        }
+        // A reload of the files reads the text again.
+        let _ = files_of(s);
+        let (Some(f), Some(from)) = (shown_file(s), versions_from(s)) else {
+            return;
+        };
+        let Some(folder) = s.key.with(|k| k.as_ref().map(|k| k.folder.clone())) else {
+            return;
+        };
+        // Another file blanks the view; a reload of the same one keeps it.
+        let shown = (s.shown.get(), f.path.clone());
+        if last.borrow().as_ref() != Some(&shown) {
+            untracked(|| out.set(Load::Loading));
+            *last.borrow_mut() = Some(shown);
+        }
+        let latest = generation.clone();
+        spawn(async move {
+            let loaded = blocking(move || data::load_markdown(&folder, &from, &f.path)).await;
+            if latest.get() == current {
+                out.set(match loaded {
+                    Ok(Ok(text)) => Load::Ready(Arc::from(text)),
+                    Ok(Err(e)) => Load::Failed(e),
+                    Err(e) => Load::Failed(e.to_string()),
+                });
+            }
+        });
+    });
+    out
+}
+
 /// The old path in a file's patch, when it was renamed.
 fn renamed_from(patch: &str) -> Option<String> {
     patch
@@ -2099,10 +2146,9 @@ enum Body {
     Other(u64),
 }
 
-fn diff_column(ctx: &Ctx, s: Screen) -> View {
-    let diff = file_diff(s);
-    let prefs = ctx.prefs;
-    let header = dynamic(move || {
+/// The shown file's folder, name and counts.
+fn file_title(s: Screen) -> AnyElement {
+    dynamic(move || {
         let f = shown_file(s)?;
         // The folder is cut before the file name.
         let (dir, name) = match f.path.rfind('/') {
@@ -2149,7 +2195,13 @@ fn diff_column(ctx: &Ctx, s: Screen) -> View {
                         ),
                 ),
         )
-    });
+    })
+    .into_element()
+}
+
+fn diff_column(ctx: &Ctx, s: Screen) -> View {
+    let diff = file_diff(s);
+    let prefs = ctx.prefs;
     let both =
         computed(move || diff.with(|d| matches!(d, Load::Ready(Diff::Image(i)) if i.both())));
     let image = computed(move || diff.with(|d| matches!(d, Load::Ready(Diff::Image(_)))));
@@ -2157,6 +2209,7 @@ fn diff_column(ctx: &Ctx, s: Screen) -> View {
         let ctx = ctx.clone();
         dynamic(move || both.get().then(|| crate::image_diff::mode_switch(&ctx)))
     };
+    let (preview, markdown_modes) = markdown_switch(ctx, s);
     let menu = s.menu;
     let options = move || {
         view()
@@ -2195,12 +2248,61 @@ fn diff_column(ctx: &Ctx, s: Screen) -> View {
                 .px(px(14.0))
                 .border_b_1()
                 .border_color(hairline())
-                .child(view().flex_1().min_w(px(0.0)).child(header))
+                .child(view().flex_1().min_w(px(0.0)).child(file_title(s)))
                 .child(image_modes)
-                // Lines, words and whitespace mean nothing for a picture.
-                .child(dynamic(move || (!image.get()).then(options))),
+                .child(markdown_modes)
+                // Lines, words and whitespace mean nothing for a picture or a
+                // rendered file.
+                .child(dynamic(move || {
+                    (!image.get() && !preview.get()).then(options)
+                })),
         )
-        .child(diff_body(ctx, s, diff))
+        .child(body(ctx, s, diff, preview))
+}
+
+/// Whether the shown file is rendered, and "Diff | Preview" for a Markdown file.
+fn markdown_switch(ctx: &Ctx, s: Screen) -> (Memo<bool>, AnyElement) {
+    let prefs = ctx.prefs;
+    // A deleted file has no new version to render.
+    let markdown = computed(move || {
+        shown_file(s)
+            .is_some_and(|f| gitublo_core::is_markdown(&f.path) && f.status != FileStatus::Deleted)
+    });
+    let preview = computed(move || markdown.get() && prefs.with(|p| p.diff.markdown_preview));
+    let ctx = ctx.clone();
+    let modes = dynamic(move || markdown.get().then(|| crate::markdown::mode_switch(&ctx)));
+    (preview, modes.into_element())
+}
+
+/// The diff, or the Markdown file rendered.
+fn body(ctx: &Ctx, s: Screen, diff: Signal<Load<Diff>>, preview: Memo<bool>) -> View {
+    let ctx = ctx.clone();
+    let text = markdown_text(s, preview);
+    // New text of the same file swaps in place, so the preview keeps its
+    // scroll position when the file is saved.
+    let state = computed(move || {
+        text.with(|t| match t {
+            Load::Loading => Load::Loading,
+            Load::Ready(_) => Load::Ready(()),
+            Load::Failed(e) => Load::Failed(e.clone()),
+        })
+    });
+    view().flex_1().min_h(px(0.0)).child(dynamic(move || {
+        if !preview.get() {
+            return diff_body(&ctx, s, diff);
+        }
+        dynamic(move || match state.get() {
+            Load::Loading => view().flex_1().into_element(),
+            Load::Failed(e) => message(&e, DIM).into_element(),
+            Load::Ready(()) => crate::markdown::preview(move || {
+                text.with(|t| match t {
+                    Load::Ready(t) => Some(SharedString::from(t.clone())),
+                    _ => None,
+                })
+            }),
+        })
+        .into_element()
+    }))
 }
 
 /// What to say for a file patch with no lines to show, or `None` when it has some.

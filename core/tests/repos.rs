@@ -565,3 +565,37 @@ fn tags_by_commit() {
     assert!(!found.contains_key(&side));
     assert_eq!(snapshot(&repo.join(".git")), before);
 }
+
+#[test]
+fn new_version_of_a_text_file() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(&t.path().join("r"));
+    commit_bytes(&repo, "README.md", b"# One\n", "docs: one");
+    let first = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    commit_bytes(&repo, "README.md", b"# Two\n", "docs: two");
+    let second = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    let bytes = |v: Version| match v {
+        Version::Bytes(b) => b,
+        other => panic!("no bytes: {other:?}"),
+    };
+
+    let v = new_version(&repo, Versions::Commit(&first), "README.md").unwrap();
+    assert_eq!(bytes(v), b"# One\n");
+    let range = Versions::Range {
+        from: &first,
+        to: &second,
+    };
+    assert_eq!(
+        bytes(new_version(&repo, range, "README.md").unwrap()),
+        b"# Two\n"
+    );
+    fs::write(repo.join("README.md"), b"# Three\n").unwrap();
+    let before = snapshot(&repo.join(".git"));
+    let v = new_version(&repo, Versions::Working, "README.md").unwrap();
+    assert_eq!(bytes(v), b"# Three\n");
+    assert_eq!(
+        new_version(&repo, Versions::Working, "gone.md").unwrap(),
+        Version::Missing
+    );
+    assert_eq!(snapshot(&repo.join(".git")), before);
+}
