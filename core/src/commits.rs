@@ -179,11 +179,19 @@ fn repo_names(path: &Path) -> std::sync::Arc<std::collections::HashMap<String, S
     names
 }
 
+/// A noreply address is not one person's: every Claude model signs with
+/// noreply@anthropic.com. GitHub's own ("1+ann@users.noreply.github.com") are.
+fn is_shared(email: &str) -> bool {
+    let local = email.split('@').next().unwrap_or_default().trim();
+    local.eq_ignore_ascii_case("noreply") || local.eq_ignore_ascii_case("no-reply")
+}
+
 /// Replaces a login-style name (no space) with the full name known for its email.
 pub fn full_names(list: &mut [Commit], known: &std::collections::HashMap<String, String>) {
     for c in list.iter_mut() {
         for (name, email) in c.authors.iter_mut().zip(&c.emails) {
             if !name.trim().contains(' ')
+                && !is_shared(email)
                 && let Some(full) = known.get(&email.to_lowercase())
             {
                 name.clone_from(full);
@@ -194,12 +202,16 @@ pub fn full_names(list: &mut [Commit], known: &std::collections::HashMap<String,
 
 /// Gives each email one name: a person who committed as "Ann Lee" and as
 /// "annlee" (from a web editor, say) shows as "Ann Lee" everywhere.
-/// A full name with a space wins, then the most used one.
+/// A full name with a space wins, then the most used one. Names behind a
+/// shared noreply address stay as written.
 pub fn unify_names(list: &mut [Commit]) {
     let mut seen: std::collections::HashMap<String, Vec<(String, usize)>> =
         std::collections::HashMap::new();
     for c in list.iter() {
         for (name, email) in c.authors.iter().zip(&c.emails) {
+            if is_shared(email) {
+                continue;
+            }
             let names = seen.entry(email.to_lowercase()).or_default();
             match names.iter_mut().find(|(n, _)| n == name) {
                 Some((_, count)) => *count += 1,
@@ -273,6 +285,36 @@ mod tests {
         unify_names(&mut list);
         let names: Vec<&str> = list.iter().map(|c| c.authors[0].as_str()).collect();
         assert_eq!(names, ["Ann Lee", "Ann Lee", "Ann Lee", "bo"]);
+    }
+
+    #[test]
+    fn names_behind_a_noreply_address_stay_apart() {
+        let mut list = vec![
+            commit("Claude Opus 5.6", "noreply@anthropic.com"),
+            commit("Claude Opus 4.7", "noreply@anthropic.com"),
+            commit("Claude Opus 4.7", "noreply@anthropic.com"),
+            commit("Claude", "noreply@anthropic.com"),
+            commit("annlee", "1+annlee@users.noreply.github.com"),
+            commit("Ann Lee", "1+annlee@users.noreply.github.com"),
+        ];
+        unify_names(&mut list);
+        let known = std::collections::HashMap::from([(
+            "noreply@anthropic.com".to_owned(),
+            "Claude Opus 4.7".to_owned(),
+        )]);
+        full_names(&mut list, &known);
+        let names: Vec<&str> = list.iter().map(|c| c.authors[0].as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Claude Opus 5.6",
+                "Claude Opus 4.7",
+                "Claude Opus 4.7",
+                "Claude",
+                "Ann Lee",
+                "Ann Lee"
+            ]
+        );
     }
 
     #[test]
