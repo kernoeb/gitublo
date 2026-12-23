@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  NSH_VERSION: v0.10.1
+  NSH_VERSION: v0.11.0
   CARGO_TERM_COLOR: always
 
 jobs:

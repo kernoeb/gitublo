@@ -3,7 +3,6 @@
 
 use std::path::{Path, PathBuf};
 
-use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
 use nsh_icon_lucide::Lucide;
 
@@ -630,14 +629,15 @@ fn name_of(path: &Path) -> String {
 /// Opens the system's folder picker; what the user picks joins the list.
 fn choose(ctx: &Ctx) {
     let ctx = ctx.clone();
-    let dialog = OpenDialog::folders()
-        .multiple(true)
+    let picked = file_dialog()
         .title("Add folders and repositories")
-        .button_label("Add");
+        .button_label("Add")
+        .open_folders();
     spawn(async move {
-        match pick_paths(dialog).await {
-            Ok(Some(paths)) => take(&ctx, paths),
-            Ok(None) => {}
+        match picked.await {
+            // Empty when cancelled.
+            Ok(paths) if paths.is_empty() => {}
+            Ok(paths) => take(&ctx, paths),
             Err(e) => log::warn!("folder picker: {e}"),
         }
     });

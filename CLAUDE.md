@@ -1,6 +1,6 @@
 # Gitublo
 
-A read-only Git dashboard for macOS and Linux. Rust 2024, Rust 1.97+, NSH 0.10.1. Licence: MIT OR Apache-2.0. User docs: [docs/USAGE.md](docs/USAGE.md).
+A read-only Git dashboard for macOS and Linux. Rust 2024, Rust 1.97+, NSH 0.11.0. Licence: MIT OR Apache-2.0. User docs: [docs/USAGE.md](docs/USAGE.md).
 
 ## Layout
 
