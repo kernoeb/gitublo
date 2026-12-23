@@ -98,6 +98,7 @@ fn body(
     current: Memo<Option<BranchRow>>,
 ) -> View {
     let header = header(ctx, p, m, open, current);
+    let (tick, updated) = (ctx.tick, m.updated_at);
     let who = view()
         .flex_row()
         .flex_wrap()
@@ -108,11 +109,14 @@ fn body(
         .child(mono(m.source_branch.clone(), 12.0, FG2))
         .child(label("into", 12.0, MUTED))
         .child(mono(m.target_branch.clone(), 12.0, FG2))
-        .child(label(
-            format!("· updated {}", ago_long(m.updated_at)),
-            12.0,
-            MUTED,
-        ));
+        .child(
+            text(move || {
+                tick.get();
+                format!("· updated {}", ago_long(updated))
+            })
+            .text_size(px(12.0))
+            .text_color(c(MUTED)),
+        );
     let pipelines = ctx.pipelines;
     let key = (p.id.clone(), m.number);
     let known = m.pipeline;

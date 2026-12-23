@@ -1376,7 +1376,10 @@ fn age_width(all: &[Commit], rows: &[HistoryRow]) -> f32 {
 #[derive(Clone, Copy)]
 struct Widths {
     faces: f32,
-    age: f32,
+    /// Grows when "now" becomes "12m".
+    age: Memo<f32>,
+    /// Moves when the ages are to be read again.
+    tick: Signal<u64>,
 }
 
 /// The faces column fits the row with the most authors, up to 3, so the tag
@@ -1405,8 +1408,14 @@ struct HistoryRow {
 }
 
 fn history(ctx: &Ctx, s: Screen) -> View {
-    let pictures = ctx.pictures;
+    let (pictures, tick) = (ctx.pictures, ctx.tick);
+    // Changes at midnight only: the day headings are made anew then.
+    let today = computed(move || {
+        tick.get();
+        gitublo_core::local_day(crate::style::now())
+    });
     let list = dynamic(move || {
+        today.get();
         let all = match s.commits.get() {
             Load::Loading => return view(),
             Load::Failed(e) => return calm(&e, if e == MISSING { DIM } else { RED }),
@@ -1430,11 +1439,16 @@ fn history(ctx: &Ctx, s: Screen) -> View {
                 commit: i,
             });
         }
-        let widths = Widths {
-            faces: faces_width(&all, &rows),
-            age: age_width(&all, &rows),
-        };
+        let faces = faces_width(&all, &rows);
         let rows = Rc::new(rows);
+        let age = {
+            let (all, rows) = (all.clone(), rows.clone());
+            computed(move || {
+                tick.get();
+                age_width(&all, &rows)
+            })
+        };
+        let widths = Widths { faces, age, tick };
         let host = s.host.get();
         let host = Rc::new(host);
         view().flex_1().min_h(px(0.0)).child(
@@ -1500,6 +1514,7 @@ fn commit_row(
     let on = Item::Commit(cm.sha.clone());
     let kind = cm.kind.clone().unwrap_or_default();
     let merge = cm.is_merge;
+    let time = cm.time;
     let authors = &cm.authors[..cm.authors.len().min(3)];
     let hovered = signal(false);
     let picked = {
@@ -1573,10 +1588,15 @@ fn commit_row(
                 .child(faces(pictures, host, authors, &cm.emails, FACE)),
         )
         .child(
-            label(ago_short(cm.time), 12.0, FAINT)
-                .w(px(widths.age))
-                .flex_none()
-                .text_right(),
+            text(move || {
+                widths.tick.get();
+                ago_short(time)
+            })
+            .text_size(px(12.0))
+            .text_color(c(FAINT))
+            .w(move || px(widths.age.get()))
+            .flex_none()
+            .text_right(),
         )
         // In the row's right margin, after the age, so no column moves for it.
         .child(ahead.map(|upstream| {
