@@ -7,10 +7,10 @@
 <p align="center">A read-only view of every Git repository on your Mac or Linux machine.</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-blue" alt="Licence: MIT or Apache 2.0">
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="Platform: macOS and Linux">
-  <img src="https://img.shields.io/badge/Rust-1.97%2B-orange?logo=rust" alt="Rust 1.97 or later">
-  <img src="https://img.shields.io/badge/built%20with-NSH-6f42c1" alt="Built with NSH">
+  <img src="https://badgen.net/badge/licence/MIT%20OR%20Apache-2.0/blue" alt="Licence: MIT or Apache 2.0">
+  <img src="https://badgen.net/badge/platform/macOS%20%7C%20Linux/grey" alt="Platform: macOS and Linux">
+  <a href="https://www.rust-lang.org"><img src="https://badgen.net/badge/Rust/1.97%2B/orange?icon=rust" alt="Rust 1.97 or later"></a>
+  <img src="https://badgen.net/badge/built%20with/NSH/6f42c1" alt="Built with NSH">
 </p>
 
 Gitublo shows the state of all your projects in one window: what changed, on which branch, and whether the pipeline passed. It is for developers who work on many repositories and want to look, not touch.
