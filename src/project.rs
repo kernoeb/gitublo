@@ -84,6 +84,13 @@ pub enum Item {
     Uncommitted,
     Whole,
     Commit(String),
+    /// Every commit from the first picked to the last, both included. `shas`
+    /// has them as they were picked: a merge can later list others in between.
+    Commits {
+        anchor: String,
+        head: String,
+        shas: Rc<Vec<String>>,
+    },
 }
 
 /// The item the user picked, or the default the screen settled on, and the
@@ -299,6 +306,13 @@ impl Controls {
         }
     }
 
+    /// Adds commits to those selected, or takes some off, in the history.
+    pub fn extend_in(&self, pane: Pane, mv: Move) {
+        if pane == Pane::History {
+            extend_in_history(self.screen, mv);
+        }
+    }
+
     /// Scrolls the diff to the next or previous change.
     pub fn jump_to_change(&self, next: bool) {
         let Some(api) = self.screen.diff.api::<DiffViewApi>() else {
@@ -321,6 +335,10 @@ impl Controls {
             s.panel.set(false);
         } else if pipeline_unfolded(s) {
             s.unfolded.set(None);
+        } else if s.pane.get_untracked() == Pane::History
+            && let Some(Item::Commits { head, .. }) = s.shown.get_untracked()
+        {
+            pick_item(s, Item::Commit(head));
         } else {
             return false;
         }
@@ -346,6 +364,62 @@ fn pick_item(s: Screen, item: Item) {
         s.file.set(None);
         s.pane.set(Pane::History);
     });
+}
+
+/// Selects every commit from the one picked first to `sha`.
+fn extend_to(s: Screen, sha: String) {
+    let item = match s.shown.get_untracked() {
+        Some(Item::Commit(anchor) | Item::Commits { anchor, .. }) if anchor != sha => {
+            s.commits.with_untracked(|c| match c {
+                Load::Ready(all) => several(all, anchor, &sha),
+                _ => None,
+            })
+        }
+        _ => None,
+    }
+    .unwrap_or(Item::Commit(sha));
+    if s.shown.with_untracked(|i| i.as_ref() == Some(&item)) {
+        s.pane.set(Pane::History);
+    } else {
+        pick_item(s, item);
+    }
+}
+
+/// The commits from `anchor` to `head` in the history. None when one of them
+/// is not in its loaded part.
+fn several(all: &[Commit], anchor: String, head: &str) -> Option<Item> {
+    let at = |sha: &str| all.iter().position(|c| c.sha == sha);
+    let (a, b) = (at(&anchor)?, at(head)?);
+    let shas = all[a.min(b)..=a.max(b)].iter().map(|c| c.sha.clone());
+    Some(Item::Commits {
+        shas: Rc::new(shas.collect()),
+        anchor,
+        head: head.to_owned(),
+    })
+}
+
+/// The selected commits, newest first. None unless several are.
+fn picked_commits(s: Screen) -> Option<Vec<Commit>> {
+    let Some(Item::Commits { shas, .. }) = s.shown.get() else {
+        return None;
+    };
+    s.commits.with(|c| match c {
+        Load::Ready(all) => Some(
+            all.iter()
+                .filter(|c| shas.contains(&c.sha))
+                .cloned()
+                .collect(),
+        ),
+        _ => None,
+    })
+}
+
+fn is_picked(s: Screen, sha: &str) -> bool {
+    s.shown.with(|i| match i {
+        Some(Item::Commit(on)) => on == sha,
+        Some(Item::Commits { shas, .. }) => shas.iter().any(|on| on == sha),
+        _ => false,
+    })
 }
 
 /// Picks an item of the row on screen.
@@ -578,6 +652,14 @@ fn choose_item(
     {
         return Some(item.clone());
     }
+    // Some of several commits left the loaded history: an end still there stays.
+    if let (Some(Item::Commits { anchor, head, .. }), Load::Ready(list)) = (picked, commits)
+        && let Some(sha) = [head, anchor]
+            .into_iter()
+            .find(|sha| list.contains(&sha.as_str()))
+    {
+        return Some(Item::Commit(sha.clone()));
+    }
     if worktree {
         match changes {
             Load::Ready(n) if *n > 0 => return Some(Item::Uncommitted),
@@ -604,6 +686,11 @@ fn still_there(item: &Item, worktree: bool, base: &Load<u32>, commits: &Load<Vec
         Item::Whole => !matches!(base, Load::Ready(0)),
         Item::Commit(sha) => match commits {
             Load::Ready(list) if list.len() < data::COMMIT_LIMIT => list.contains(&sha.as_str()),
+            _ => true,
+        },
+        // The files column tells whose they are and when: it needs them all.
+        Item::Commits { shas, .. } => match commits {
+            Load::Ready(list) => shas.iter().all(|s| list.contains(&s.as_str())),
             _ => true,
         },
     }
@@ -744,9 +831,7 @@ const MISSING: &str = "This branch is not on this machine yet";
 /// Loads the files and patch of the whole branch or of a commit when chosen.
 fn load_item(s: Screen) {
     let generation = Rc::new(Cell::new(0u64));
-    let last = Rc::new(std::cell::RefCell::new(
-        None::<(PathBuf, Result<String, BranchBase>)>,
-    ));
+    let last = Rc::new(std::cell::RefCell::new(None::<(PathBuf, Target)>));
     effect(move || {
         let item = s.shown.get();
         let folder = s.key.with(|k| k.as_ref().map(|k| k.folder.clone()));
@@ -754,11 +839,12 @@ fn load_item(s: Screen) {
         generation.set(current);
         let Some(folder) = folder else { return };
         let target = match item {
-            Some(Item::Commit(sha)) => Ok(sha),
+            Some(Item::Commit(sha)) => Target::Commit(sha),
             Some(Item::Whole) => match s.base.get() {
-                Load::Ready(Some(b)) => Err(b),
+                Load::Ready(Some(b)) => Target::Branch(b),
                 _ => return,
             },
+            Some(Item::Commits { shas, .. }) => Target::Commits(shas.to_vec()),
             _ => return,
         };
         // Only another commit or branch blanks the files: a reload of the same
@@ -771,8 +857,9 @@ fn load_item(s: Screen) {
         let latest = generation.clone();
         spawn(async move {
             let loaded = blocking(move || match target {
-                Ok(sha) => data::load_commit(&folder, &sha),
-                Err(base) => data::load_range(&folder, &base),
+                Target::Commit(sha) => data::load_commit(&folder, &sha),
+                Target::Branch(base) => data::load_range(&folder, &base),
+                Target::Commits(shas) => data::load_together(&folder, &shas),
             })
             .await;
             if latest.get() != current {
@@ -785,6 +872,14 @@ fn load_item(s: Screen) {
             });
         });
     });
+}
+
+/// What the files column reads from git.
+#[derive(Clone, PartialEq)]
+enum Target {
+    Commit(String),
+    Branch(BranchBase),
+    Commits(Vec<String>),
 }
 
 /// The files of what is selected.
@@ -1587,7 +1682,7 @@ fn commit_row(
     widths: Widths,
 ) -> View {
     let sha = cm.sha.clone();
-    let on = Item::Commit(cm.sha.clone());
+    let on = cm.sha.clone();
     let kind = cm.kind.clone().unwrap_or_default();
     let merge = cm.is_merge;
     let time = cm.time;
@@ -1595,7 +1690,7 @@ fn commit_row(
     let hovered = signal(false);
     let picked = {
         let on = on.clone();
-        move || s.shown.with(|i| i.as_ref() == Some(&on))
+        move || is_picked(s, &on)
     };
     view()
         .h(px(26.0))
@@ -1609,13 +1704,17 @@ fn commit_row(
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .selected_bg(
-            move || {
-                (s.shown.with(|i| i.as_ref() == Some(&on)))
-                    .then(|| selection(s.pane.get() == Pane::History))
-            },
+            move || is_picked(s, &on).then(|| selection(s.pane.get() == Pane::History)),
             white_a(0.035),
         )
-        .on_press(move || pick_item(s, Item::Commit(sha.clone())))
+        .test_id("commit-row")
+        .on_press(move |e: &PressEvent| {
+            if e.modifiers.shift {
+                extend_to(s, sha.clone());
+            } else {
+                pick_item(s, Item::Commit(sha.clone()));
+            }
+        })
         // Merges are grey and quiet, so the eye skips them. A commit with no
         // type has no label, so its subject starts where the others' types do.
         .child(if merge {
@@ -1747,6 +1846,7 @@ fn files_column(ctx: &Ctx, s: Screen) -> View {
         let ctx = ctx.clone();
         dynamic(move || match s.shown.get() {
             Some(Item::Commit(sha)) => commit_detail(&ctx, s, &sha),
+            Some(Item::Commits { .. }) => commits_detail(&ctx, s),
             Some(item) => {
                 let title = match item {
                     Item::Whole => {
@@ -1828,6 +1928,65 @@ fn totals(s: Screen) -> String {
         }
         _ => String::new(),
     }
+}
+
+/// The head of the files column for several commits: how many, whose, and when.
+fn commits_detail(ctx: &Ctx, s: Screen) -> View {
+    let Some(list) = picked_commits(s) else {
+        return view().h(px(40.0)).border_b_1().border_color(hairline());
+    };
+    let hidden = s
+        .commit_q
+        .with(|q| list.len() - visible_commits(&list, q).len());
+    let mut names: Vec<String> = Vec::new();
+    let mut emails: Vec<String> = Vec::new();
+    for cm in &list {
+        for (i, name) in cm.authors.iter().enumerate() {
+            if !names.contains(name) {
+                names.push(name.clone());
+                emails.push(cm.emails.get(i).cloned().unwrap_or_default());
+            }
+        }
+    }
+    let (newest, oldest) = (
+        list.iter().map(|c| c.time).max().unwrap_or_default(),
+        list.iter().map(|c| c.time).min().unwrap_or_default(),
+    );
+    let host = s.host.get();
+    view()
+        .flex_none()
+        .pt(px(14.0))
+        .px(px(14.0))
+        .pb(px(12.0))
+        .gap(px(8.0))
+        .border_b_1()
+        .border_color(hairline())
+        .test_id("commits-detail")
+        .child(
+            label(plural(list.len(), "commit", "commits"), 14.0, FG)
+                .font_weight(FontWeight(650))
+                .line_height(px(19.0)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(faces(ctx.pictures, host.as_deref(), &names, &emails, 18.0))
+                .child(
+                    label(names.join(", "), 12.0, MUTED)
+                        .truncate()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0),
+                ),
+        )
+        .child(label(
+            format!("{} – {}", date_time(oldest), date_time(newest)),
+            11.0,
+            FAINT,
+        ))
+        .child(label(totals(s), 11.0, DIM))
+        .child((hidden > 0).then(|| label(format!("{hidden} hidden by the filter"), 11.0, FAINT)))
 }
 
 /// The commit in full: type and scope, subject, message, authors, date.
@@ -2008,13 +2167,14 @@ fn file_list(s: Screen) -> View {
         let files = match files_of(s) {
             Load::Loading => return view(),
             Load::Failed(e) if e.is_empty() => return view(),
-            Load::Failed(e) => return calm(&e, RED),
+            Load::Failed(e) => return calm(&e, if e == data::NOT_IN_A_ROW { DIM } else { RED }),
             Load::Ready(f) => f,
         };
         if files.files.is_empty() {
             let text = match s.shown.get() {
                 Some(Item::Uncommitted) => "No uncommitted changes".to_owned(),
                 Some(Item::Whole) => "No changes on this branch".to_owned(),
+                Some(Item::Commits { .. }) => "These commits change nothing in the end".to_owned(),
                 _ => "This commit changes no files".to_owned(),
             };
             return calm(&text, DIM);
@@ -2208,6 +2368,13 @@ fn versions_from(s: Screen) -> Option<data::ImageFrom> {
         Item::Commit(sha) => data::ImageFrom::Commit(sha),
         Item::Whole => match s.base.get() {
             Load::Ready(Some(b)) => data::ImageFrom::Range(b),
+            _ => return None,
+        },
+        Item::Commits { .. } => match files_of(s) {
+            Load::Ready(f) => {
+                let (from, to) = f.ends.clone()?;
+                data::ImageFrom::Between(from, to)
+            }
             _ => return None,
         },
     })
@@ -2493,6 +2660,8 @@ fn diff_body(ctx: &Ctx, s: Screen, diff: Signal<Load<Diff>>) -> AnyElement {
             Body::Other(_) => Some(untracked(|| diff.get())),
         };
         match shown {
+            // The files column says it already.
+            Some(Load::Failed(e)) if e == data::NOT_IN_A_ROW => view().flex_1(),
             Some(Load::Failed(e)) if !e.is_empty() => message(&e, RED),
             Some(Load::Loading | Load::Failed(_)) => view().flex_1(),
             Some(Load::Ready(Diff::Failed(e))) => message(&e, RED),
@@ -2655,6 +2824,36 @@ fn reveal_branch(s: Screen, key: RowKey) {
     });
 }
 
+fn show_in_history(s: Screen, sha: &str) {
+    if let Load::Ready(all) = s.commits.get_untracked() {
+        let q = s.commit_q.get_untracked();
+        let pos = visible_commits(&all, &q)
+            .iter()
+            .position(|&i| all[i].sha == sha);
+        if let Some(pos) = pos {
+            scroll_list_to(s.history_list, pos);
+        }
+    }
+}
+
+/// Moves the end of the selected commits, the first one picked stays.
+fn extend_in_history(s: Screen, mv: Move) {
+    let (Some(Item::Commit(head) | Item::Commits { head, .. }), Load::Ready(all)) =
+        (s.shown.get_untracked(), s.commits.get_untracked())
+    else {
+        move_in_list(s, Pane::History, mv);
+        return;
+    };
+    let q = s.commit_q.get_untracked();
+    let rows = visible_commits(&all, &q);
+    let at = rows.iter().position(|&i| all[i].sha == head);
+    if let Some(next) = mv.apply(at, rows.len()) {
+        let sha = all[rows[next]].sha.clone();
+        show_in_history(s, &sha);
+        extend_to(s, sha);
+    }
+}
+
 fn move_in_list(s: Screen, pane: Pane, mv: Move) {
     match pane {
         Pane::Branches => {
@@ -2690,22 +2889,18 @@ fn move_in_list(s: Screen, pane: Pane, mv: Move) {
         }
         Pane::History => {
             let items = history_items(s);
-            let shown = s.shown.get_untracked();
+            // From several commits, the move starts at the last one picked.
+            let shown = match s.shown.get_untracked() {
+                Some(Item::Commits { head, .. }) => Some(Item::Commit(head)),
+                shown => shown,
+            };
             let at = items.iter().position(|i| Some(i) == shown.as_ref());
             let Some(next) = mv.apply(at, items.len()) else {
                 return;
             };
             let item = items[next].clone();
-            if let Item::Commit(sha) = &item
-                && let Load::Ready(all) = s.commits.get_untracked()
-            {
-                let q = s.commit_q.get_untracked();
-                let pos = visible_commits(&all, &q)
-                    .iter()
-                    .position(|&i| all[i].sha == *sha);
-                if let Some(pos) = pos {
-                    scroll_list_to(s.history_list, pos);
-                }
+            if let Item::Commit(sha) = &item {
+                show_in_history(s, sha);
             }
             batch(|| {
                 set_item(s, item);
@@ -2953,6 +3148,27 @@ mod tests {
         assert_eq!(loading, Some(picked));
     }
 
+    // A new commit pushes the oldest one out of a history cut at the limit.
+    #[test]
+    fn several_commits_fall_back_to_the_end_still_loaded() {
+        let shas: Vec<String> = (0..data::COMMIT_LIMIT)
+            .map(|i| format!("{i:040}"))
+            .collect();
+        let history = Load::Ready(shas.iter().map(String::as_str).collect());
+        let several = |anchor: &str, head: &str| Item::Commits {
+            anchor: anchor.to_owned(),
+            head: head.to_owned(),
+            shas: Rc::new(vec![head.to_owned(), anchor.to_owned()]),
+        };
+        let choose =
+            |item: &Item| choose_item(Some(item), true, &Load::Ready(3), &Load::Ready(2), &history);
+        let whole = several(&shas[4], &shas[1]);
+        assert_eq!(choose(&whole), Some(whole));
+        assert_eq!(choose(&several("gone", &shas[1])), Some(commit(&shas[1])));
+        assert_eq!(choose(&several(&shas[1], "gone")), Some(commit(&shas[1])));
+        assert_eq!(choose(&several("gone", "too")), Some(Item::Uncommitted));
+    }
+
     fn files(n: usize) -> Load<Rc<Files>> {
         let list = (0..n)
             .map(|i| ChangedFile {
@@ -2983,6 +3199,28 @@ mod tests {
             })
             .collect();
         Load::Ready(Rc::new(list))
+    }
+
+    // The history is sorted by date: a merge lists its commits among the others.
+    #[test]
+    fn a_merge_does_not_add_to_several_commits() {
+        let Load::Ready(all) = history(&["c3", "c2", "c1"]) else {
+            unreachable!()
+        };
+        let picked = several(&all, "c2".to_owned(), "c3").unwrap();
+        let merged = Load::Ready(vec!["m4", "c3", "side", "c2", "c1"]);
+        let chosen = choose_item(
+            Some(&picked),
+            true,
+            &Load::Ready(0),
+            &Load::Ready(0),
+            &merged,
+        );
+        let Some(Item::Commits { shas, .. }) = chosen else {
+            panic!("{chosen:?}")
+        };
+        assert_eq!(*shas, ["c3", "c2"]);
+        assert_eq!(several(&all, "gone".to_owned(), "c3"), None);
     }
 
     // The screen's signals as the watcher drives them: the row's data lands,

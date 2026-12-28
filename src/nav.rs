@@ -99,6 +99,16 @@ pub fn bind(ctx: &Ctx) {
         let ctx = ctx.clone();
         on_key_with(keys, options(when, true), move |_| step(&ctx, mv));
     }
+    for (keys, mv) in [("shift+up", Move::Up), ("shift+down", Move::Down)] {
+        let ctx = ctx.clone();
+        on_key_with(keys, options(When::NotEditing, true), move |_| {
+            if !covered(&ctx)
+                && let Some(s) = screen(&ctx)
+            {
+                s.extend_in(ctx.pane.get_untracked(), mv);
+            }
+        });
+    }
     for (keys, forward) in [("left", false), ("right", true)] {
         let ctx = ctx.clone();
         on_key_with(keys, options(When::NotEditing, false), move |_| {

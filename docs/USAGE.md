@@ -11,7 +11,7 @@ The project list is always on the left. The project you pick fills the rest.
 - **Groups and menu**: press a group's heading to fold it. Right-click a project to star it, move it to a category of your own, hide it or show it in Finder.
 - **Branches and worktrees**: each worktree, and each branch with an open merge request, with its pipeline: ✓ passed, ✕ failed, • running. A branch with no merge request, such as `main`, shows its own latest pipeline. A worktree whose branch is already merged, by a merge commit or a squash, says "merged" so you can clean it up.
 - **Uncommitted changes and the whole branch**: the changes of the selected worktree, or every change of its branch since it left the default branch.
-- **History**: the commits of the branch, with their type, their authors and their profile pictures from GitLab, GitHub or Gravatar. A commit whose pipeline ran shows its state. Select a commit to read its full message and its files.
+- **History**: the commits of the branch, with their type, their authors and their profile pictures from GitLab, GitHub or Gravatar. A commit whose pipeline ran shows its state. Select a commit to read its full message and its files. Shift-click another one to see the changes of all the commits from one to the other as a single diff. Commits of 2 branches that are not merged together have no single diff: Gitublo then says so.
 - **Diffs down to the character**: one file at a time, unified or side by side, with changes highlighted by line, word or character. **Diff options** also hides whitespace changes, wraps long lines or shows the whole file. Gitublo keeps your choices.
 - **Automatic refresh**: Gitublo watches your repositories and updates as soon as a file changes, even when its window is in the background.
 - **Find anything**: press ⌘K, or click **Find a project**, to find a project, a branch, a merge request, one of the last 200 commits of each project, or an action. Letters can be skipped and one typo is forgiven: `gtblo` and `gitbulo` both find `gitublo`. Before you type, it lists the projects you opened lately, under **Recent**.
@@ -195,10 +195,11 @@ The window has 5 panes, left to right: the projects, the branches, the history, 
 |---|---|
 | ← and → | Go to the previous or next pane |
 | ↑ and ↓ | Move in the pane: the rest of the window follows at once. In the diff, scroll it. |
+| ⇧↑ and ⇧↓, in the history | Select several commits, to see their changes together |
 | Page Up and Page Down | Move 10 rows, or a page of the diff |
 | Home and End, or ⌥↑ and ⌥↓ | Go to the first or last row |
 | Enter | Go to the next pane |
-| Esc | Close the menu or the merge request, else go back one pane. In a filter, clear it, then leave it. |
+| Esc | Close the menu or the merge request, or go back to one commit when several are selected, else go back one pane. In a filter, clear it, then leave it. |
 | Letters, in the project list | Go to the project whose name starts with them |
 
 Opening a project from anywhere, such as the search, selects it in the project list and scrolls the list to it. A project that the list does not show, such as one with no changes in **Changed**, shows alone under "Opened" at the top. The list mode stays as you chose it.

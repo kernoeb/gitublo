@@ -7,6 +7,7 @@ use std::path::Path;
 
 use image::imageops::FilterType;
 
+use crate::status::empty_tree;
 use crate::{Error, gitx};
 
 /// Above this size a version is not read: decoding it would cost too much memory.
@@ -154,8 +155,11 @@ fn pair(
         }
         Versions::Range { from, to } => {
             let old = match old_path {
-                Some(_) => blob_at(Some(commit(from)?), old_path)?,
-                None => Version::Missing,
+                // Before the first commit there is an empty tree, and no file.
+                Some(_) if from != empty_tree(repo_path)? => {
+                    blob_at(Some(commit(from)?), old_path)?
+                }
+                _ => Version::Missing,
             };
             Ok((old, blob_at(Some(commit(to)?), new)?))
         }

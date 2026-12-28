@@ -458,6 +458,68 @@ fn commit_files_and_the_whole_branch() {
     assert_eq!(branch_base(&repo, "refs/heads/main").unwrap(), None);
 }
 
+#[test]
+fn ends_of_several_commits() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(&t.path().join("r"));
+    let made = |file: &str, content: &str| {
+        commit(&repo, file, content, file);
+        git(&repo, &["rev-parse", "HEAD"]).trim().to_owned()
+    };
+    let ends = |shas: &[&String]| {
+        let shas: Vec<String> = shas.iter().map(|s| (*s).clone()).collect();
+        commits_ends(&repo, &shas).unwrap()
+    };
+    let pair = |a: &String, b: &String| Some((a.clone(), b.clone()));
+    let one = made("a.txt", "1\n");
+    let two = made("a.txt", "2\n");
+    let three = made("b.txt", "3\n");
+    // Neighbours, in any order. A gap has no pair of ends.
+    assert_eq!(ends(&[&three, &two]), pair(&one, &three));
+    assert_eq!(ends(&[&two, &three]), pair(&one, &three));
+    assert_eq!(ends(&[&one, &three]), None);
+    // From the first commit: everything is new.
+    let (from, to) = ends(&[&one, &two, &three]).unwrap();
+    let files = range_files(&repo, &from, &to).unwrap();
+    assert_eq!(
+        files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+        ["a.txt", "b.txt"]
+    );
+    let old = new_version(
+        &repo,
+        Versions::Range {
+            from: &from,
+            to: &to,
+        },
+        "a.txt",
+    )
+    .unwrap();
+    assert_eq!(old, Version::Bytes(b"2\n".to_vec()));
+    let range = Versions::Range {
+        from: &from,
+        to: &to,
+    };
+    let pictures = image_pair(&repo, range, "a.txt", "a.txt").unwrap();
+    assert_eq!(pictures.old, Version::Missing);
+
+    // A branch from `two`, merged after `three`.
+    git(&repo, &["checkout", "-q", "-b", "side", &two]);
+    let side = made("side.txt", "s\n");
+    assert_eq!(ends(&[&side, &three]), None, "two branches, not merged");
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+    let merge = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    // The merge and its branch: compared with main before the merge.
+    assert_eq!(ends(&[&merge, &side]), pair(&three, &merge));
+    assert_eq!(ends(&[&merge, &side, &three]), pair(&two, &merge));
+    // Without the branch's own commit, the merge still counts for its changes.
+    assert_eq!(ends(&[&merge, &three]), pair(&two, &merge));
+    // A merge and the commit made on it, without the branch: as for a merge
+    // alone, all that the merge brought to main counts.
+    let four = made("c.txt", "4\n");
+    assert_eq!(ends(&[&four, &merge]), pair(&three, &four));
+}
+
 fn png(w: u32, h: u32, shade: u8) -> Vec<u8> {
     let img = image::RgbaImage::from_pixel(w, h, image::Rgba([shade, 0, 0, 255]));
     let mut out = std::io::Cursor::new(Vec::new());

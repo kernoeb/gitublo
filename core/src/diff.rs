@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -211,6 +212,78 @@ pub fn range_diff(path: &Path, from: &str, to: &str) -> Result<String, Error> {
     Ok(git::text(git::run(path, &args)?))
 }
 
+/// The two ends to compare to see the changes of `shas` together: what came
+/// before them, and the last of them. None when they do not follow each other,
+/// as with commits of two branches not merged yet.
+///
+/// # Errors
+///
+/// When git cannot read one of the commits.
+pub fn commits_ends(path: &Path, shas: &[String]) -> Result<Option<(String, String)>, Error> {
+    let picked: HashSet<&str> = shas.iter().map(String::as_str).collect();
+    let mut args = vec!["rev-list", "--parents", "--no-walk", "--end-of-options"];
+    args.extend(&picked);
+    args.push("--");
+    let listed = git::text(git::run(path, &args)?);
+    let mut tips = picked.clone();
+    let mut before: Vec<&str> = Vec::new();
+    let mut has_root = false;
+    let mut first_parents: HashMap<&str, Option<&str>> = HashMap::new();
+    for line in listed.lines() {
+        let mut parents = line.split(' ');
+        let sha = parents.next().unwrap_or_default();
+        let mut parents = parents.peekable();
+        first_parents.insert(sha, parents.peek().copied());
+        has_root |= parents.peek().is_none();
+        for parent in parents {
+            tips.remove(parent);
+            if !picked.contains(parent) && !before.contains(&parent) {
+                before.push(parent);
+            }
+        }
+    }
+    let mut tips = tips.into_iter();
+    let (Some(tip), None) = (tips.next(), tips.next()) else {
+        return Ok(None);
+    };
+    // Along first parents, a merge counts for all it brought, as when it is
+    // shown alone.
+    let mut oldest = tip;
+    let mut followed = 1;
+    while let Some(Some(parent)) = first_parents.get(oldest)
+        && picked.contains(parent)
+    {
+        oldest = parent;
+        followed += 1;
+    }
+    if followed == picked.len() {
+        let base = match first_parents.get(oldest).copied().flatten() {
+            Some(parent) => parent.to_owned(),
+            None => empty_tree(path)?,
+        };
+        return Ok(Some((base, tip.to_owned())));
+    }
+    // One commit too many is enough to know.
+    let max = format!("--max-count={}", picked.len() + 1);
+    let holds = |base: Option<&str>| -> Result<bool, Error> {
+        let not = base.map(|b| format!("^{b}"));
+        let mut args = vec!["rev-list", max.as_str(), tip];
+        args.extend(not.as_deref());
+        args.push("--");
+        let between = git::text(git::run(path, &args)?);
+        Ok(between.lines().count() == picked.len() && between.lines().all(|l| picked.contains(l)))
+    };
+    for base in before {
+        if holds(Some(base))? {
+            return Ok(Some((base.to_owned(), tip.to_owned())));
+        }
+    }
+    if has_root && holds(None)? {
+        return Ok(Some((empty_tree(path)?, tip.to_owned())));
+    }
+    Ok(None)
+}
+
 /// Where `rev` left the default branch, and how many commits it made since.
 /// None on the default branch itself, or when there is no default branch.
 ///
@@ -280,7 +353,7 @@ fn short_branch(full: &str) -> &str {
 
 /// Joins `--name-status -z` and `--numstat -z` outputs of the same diff.
 fn join_files(names: &str, numstat: &str) -> Vec<ChangedFile> {
-    let mut counts = std::collections::HashMap::new();
+    let mut counts = HashMap::new();
     let mut it = numstat.split('\0');
     while let Some(rec) = it.next() {
         let mut parts = rec.splitn(3, '\t');

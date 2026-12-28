@@ -825,6 +825,8 @@ pub enum ImageFrom {
     Working,
     Commit(String),
     Range(BranchBase),
+    /// From the first commit to the second.
+    Between(String, String),
 }
 
 impl ImageFrom {
@@ -836,6 +838,7 @@ impl ImageFrom {
                 from: &b.base,
                 to: &b.tip,
             },
+            ImageFrom::Between(from, to) => Versions::Range { from, to },
         }
     }
 }
@@ -916,11 +919,16 @@ pub struct Files {
     /// What every file shows when the patch could not be split.
     whole: Diff,
     parts: HashMap<String, std::ops::Range<usize>>,
+    /// The ends compared, for the changes of several commits.
+    pub ends: Option<(String, String)>,
 }
 
 impl PartialEq for Files {
     fn eq(&self, other: &Self) -> bool {
-        self.files == other.files && self.text == other.text && self.whole == other.whole
+        self.files == other.files
+            && self.text == other.text
+            && self.whole == other.whole
+            && self.ends == other.ends
     }
 }
 
@@ -934,6 +942,7 @@ impl Files {
                     text: Some(text.into()),
                     whole: Diff::Failed(String::new()),
                     parts,
+                    ends: None,
                 }
             }
             Ok(text) => Files {
@@ -941,12 +950,14 @@ impl Files {
                 text: None,
                 whole: Diff::of(text, what),
                 parts: HashMap::new(),
+                ends: None,
             },
             Err(e) => Files {
                 files,
                 text: None,
                 whole: Diff::Failed(e),
                 parts: HashMap::new(),
+                ends: None,
             },
         }
     }
@@ -996,6 +1007,27 @@ pub fn load_range(path: &Path, base: &BranchBase) -> Result<Files, String> {
         gitublo_core::range_files(path, &base.base, &base.tip).map_err(|e| e.to_string())?;
     let text = gitublo_core::range_diff(path, &base.base, &base.tip).map_err(|e| e.to_string());
     Ok(Files::new(files, text, "Branch diff"))
+}
+
+/// Said when the commits picked have no combined diff.
+pub const NOT_IN_A_ROW: &str =
+    "These commits do not follow each other in Git, so their changes cannot be shown together";
+
+/// The changes of several commits together.
+///
+/// # Errors
+///
+/// [`NOT_IN_A_ROW`] when they are on separate branches, or when git cannot
+/// compare them.
+pub fn load_together(path: &Path, shas: &[String]) -> Result<Files, String> {
+    let (from, to) = gitublo_core::commits_ends(path, shas)
+        .map_err(|e| e.to_string())?
+        .ok_or(NOT_IN_A_ROW)?;
+    let files = gitublo_core::range_files(path, &from, &to).map_err(|e| e.to_string())?;
+    let text = gitublo_core::range_diff(path, &from, &to).map_err(|e| e.to_string());
+    let mut out = Files::new(files, text, "Diff of these commits");
+    out.ends = Some((from, to));
+    Ok(out)
 }
 
 /// The full name of branch `name`: the local one, else origin's. None when

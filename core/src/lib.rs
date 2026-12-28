@@ -31,8 +31,8 @@ pub use commits::{
     Conventional, co_author_entries, co_authors, commits, parse_conventional, tags, unpushed,
 };
 pub use diff::{
-    branch_base, branch_ref, commit_diff, commit_files, range_diff, range_files, split_patch,
-    working_diff,
+    branch_base, branch_ref, commit_diff, commit_files, commits_ends, range_diff, range_files,
+    split_patch, working_diff,
 };
 pub use discover::{discover, repository_of};
 pub use error::Error;

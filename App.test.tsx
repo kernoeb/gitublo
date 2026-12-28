@@ -123,6 +123,27 @@ test("a commit's pipeline unfolds in place", async () => {
   expect(app.shows("id:commit-pipeline")).toBe(true);
 });
 
+test("a Shift-click shows the changes of several commits together", async () => {
+  const app = await open(".", { width: 1440, height: 900, platform: "macos" });
+  if (firstRun(app.texts())) return;
+  await app.waitUntil(() => loaded(app.texts()), { timeout: 30000 });
+  if (!app.shows("id:project-shop-frontend")) return;
+  await app.press("id:project-shop-frontend");
+  await app.waitFor("id:commit-row >> nth=0");
+  await app.press("id:commit-row >> nth=0");
+  expect(app.shows("id:commits-detail")).toBe(false);
+  await app.keyboard.down("shift");
+  await app.press("id:commit-row >> nth=2");
+  await app.keyboard.up("shift");
+  await app.waitFor("id:commits-detail >> text:3 commits");
+  // Shift and an arrow move the end picked last, Esc keeps that one alone.
+  await app.keyboard.press("shift+up");
+  await app.waitFor("id:commits-detail >> text:2 commits");
+  await app.waitFor("id:commits-detail >> text:/^\\d+ files?/");
+  await app.keyboard.press("escape");
+  await app.waitFor("id:commits-detail", { state: "gone" });
+});
+
 type App = Awaited<ReturnType<typeof open>>;
 
 /** Opens the sheet of watched folders through the palette. */

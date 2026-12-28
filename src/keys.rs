@@ -33,6 +33,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("left|right", "Previous or next pane"),
             ("up|down", "Move in the pane, or scroll the diff"),
+            ("shift+up|shift+down", "Select several commits"),
             ("pageup|pagedown", "Move 10 rows, or a page of the diff"),
             ("home|end", "First or last row"),
             ("alt+up|alt+down", "First or last row"),
