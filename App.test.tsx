@@ -96,6 +96,33 @@ test("the diff options menu opens and closes", async () => {
   expect(app.shows("id:diff-menu")).toBe(false);
 });
 
+// The demo data of tools/demo: the last pushed commits of the branch have a pipeline.
+test("a commit's pipeline unfolds in place", async () => {
+  const app = await open(".", { width: 1440, height: 900, platform: "macos" });
+  if (firstRun(app.texts())) return;
+  await app.waitUntil(() => loaded(app.texts()), { timeout: 30000 });
+  if (!app.shows("id:project-shop-frontend")) return;
+  await app.press("id:project-shop-frontend");
+  await app.waitFor("History");
+  const subject = "suggest products while typing";
+  if (!app.texts().includes(subject)) return;
+  await app.press(subject);
+  try {
+    await app.waitFor("id:commit-pipeline", { timeout: 5000 });
+  } catch {
+    return; // No fixture for the pipelines.
+  }
+  await app.waitFor("· #46999 · 9 min");
+  expect(app.shows("id:commit-badge")).toBe(true);
+  expect(app.shows("id:commit-pipeline-open")).toBe(false);
+  await app.press("id:commit-pipeline");
+  await app.waitFor("Show all 4 jobs by stage");
+  expect(app.texts()).toContain("Open in GitLab");
+  await app.keyboard.press("escape");
+  expect(app.shows("id:commit-pipeline-open")).toBe(false);
+  expect(app.shows("id:commit-pipeline")).toBe(true);
+});
+
 type App = Awaited<ReturnType<typeof open>>;
 
 /** Opens the sheet of watched folders through the palette. */

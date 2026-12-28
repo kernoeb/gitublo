@@ -18,7 +18,7 @@ Cargo workspace with 2 crates: the app (`.`, package `nsh-app-gitublo`) and `cor
 - `lib.rs`: the `App` root. `main.rs`: runs the app on the native backend.
 - `data.rs`: prefs, roots, scan, watcher, project details. `forge.rs`: keeps merge requests fresh on its own thread.
 - `update.rs`: the app's own updates, with `nsh-updater`: check, download, install on restart or quit.
-- `sidebar.rs`, `project.rs`, `mr_panel.rs`, `merge_requests.rs`, `issue.rs`: main views.
+- `sidebar.rs`, `project.rs`, `commit_pipeline.rs`, `mr_panel.rs`, `merge_requests.rs`, `issue.rs`: main views.
 - `palette.rs`, `search.rs`: the ⌘K palette and what it searches. `keys.rs`, `nav.rs`: shortcuts and pane navigation.
 - `add_sheet.rs`, `adding.rs`, `folders.rs`, `watched.rs`, `first_run.rs`: adding and listing folders.
 - `diff_menu.rs`, `style.rs`, `icons.rs`, `widgets.rs`, `theme.json`.
@@ -111,7 +111,7 @@ Gitublo never writes to a repository or a server.
 ## README screenshots
 
 `docs/screenshots/` holds 2 screenshots of invented data, 1440 × 900 points on a Retina screen (2880 × 1800 pixels). To make them again:
-1. Build the demo: `tools/demo/mkdemo.sh /tmp/gitublo-demo` (repositories and config, macOS only) and `tools/demo/mkfixture.py /tmp/gitublo-demo-fixture` (merge requests, pipelines, pictures).
+1. Build the demo: `tools/demo/mkdemo.sh /tmp/gitublo-demo` (repositories and config, macOS only) and `tools/demo/mkfixture.py /tmp/gitublo-demo-fixture /tmp/gitublo-demo` (merge requests, the pipelines of the demo's commits, pipelines, pictures).
 2. Run `HOME=/tmp/gitublo-demo GITUBLO_FORGE_FIXTURE=/tmp/gitublo-demo-fixture GITUBLO_SCREEN=project GITUBLO_PROJECT=shop-frontend cargo run`.
 3. Size the window to 1440 × 900 on the Retina screen, focus it, and capture it with `screencapture -x -o -l <window id>`.
 - `project.png`: as it opens, on the uncommitted changes.

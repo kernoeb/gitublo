@@ -120,9 +120,10 @@ fn body(
     let pipelines = ctx.pipelines;
     let key = (p.id.clone(), m.number);
     let known = m.pipeline;
+    let all_jobs = signal(false);
     let pipeline = dynamic(move || {
         let found = pipelines.with(|all| all.get(&key).cloned());
-        pipeline_box(known, found)
+        pipeline_box(known, found, all_jobs)
     });
     view()
         .absolute()
@@ -258,7 +259,7 @@ pub(crate) fn tally(jobs: &[Job]) -> (usize, usize, usize, usize) {
     )
 }
 
-fn duration_text(secs: u64) -> String {
+pub(crate) fn duration_text(secs: u64) -> String {
     match secs {
         0..60 => format!("{secs} s"),
         60..3600 => format!("{} min", secs / 60),
@@ -266,7 +267,7 @@ fn duration_text(secs: u64) -> String {
     }
 }
 
-fn state_words(s: Option<PipelineStatus>) -> &'static str {
+pub(crate) fn state_words(s: Option<PipelineStatus>) -> &'static str {
     match s {
         Some(PipelineStatus::Passed) => "Pipeline passed",
         Some(PipelineStatus::Failed) => "Pipeline failed",
@@ -282,6 +283,7 @@ fn state_words(s: Option<PipelineStatus>) -> &'static str {
 fn pipeline_box(
     known: Option<PipelineStatus>,
     found: Option<Result<Option<Pipeline>, String>>,
+    all_jobs: Signal<bool>,
 ) -> View {
     let frame = view()
         .gap(px(10.0))
@@ -319,7 +321,6 @@ fn pipeline_box(
             );
         }
     };
-    let (passed, failed, running, waiting) = tally(&p.jobs);
     let url = p.url.clone();
     let mut facts = Vec::new();
     if let Some(id) = p.id {
@@ -341,7 +342,15 @@ fn pipeline_box(
                 .cursor(Cursor::Pointer)
                 .on_press(move || open_in_browser(url.clone())),
         );
-    let bar = stage_bar(&p);
+    frame.child(head).child(jobs_view(&p, all_jobs, true))
+}
+
+/// The stages as a bar, the job counts, the jobs that failed or run, and all
+/// the jobs on request. `expanded` outlives a refresh, which draws this again.
+/// `total` adds the number of jobs to the counts, where there is room for it.
+pub(crate) fn jobs_view(p: &Pipeline, expanded: Signal<bool>, total: bool) -> View {
+    let (passed, failed, running, waiting) = tally(&p.jobs);
+    let bar = stage_bar(p);
     let count = |n: usize, color: u32, word: &'static str| {
         (n > 0).then(|| {
             view()
@@ -353,13 +362,14 @@ fn pipeline_box(
     };
     let counts = view()
         .flex_row()
+        .flex_wrap()
         .gap(px(14.0))
         .child(count(passed, GREEN, "passed"))
         .child(count(failed, RED, "failed"))
         .child(count(running, ACCENT, "running"))
         .child(count(waiting, MUTED, "waiting"))
         .child(view().flex_1())
-        .child(label(plural(p.jobs.len(), "job", "jobs"), 12.0, MUTED));
+        .child(total.then(|| label(plural(p.jobs.len(), "job", "jobs"), 12.0, MUTED)));
     // Failed jobs first, then the running ones.
     let mut notable: Vec<&Job> = p
         .jobs
@@ -373,9 +383,9 @@ fn pipeline_box(
         .collect();
     notable.sort_by_key(|j| j.status != Some(PipelineStatus::Failed));
     let notable: Vec<View> = notable.into_iter().map(job_row).collect();
-    let all = all_jobs(p.jobs.clone(), p.stages.clone());
-    frame
-        .child(head)
+    let all = all_jobs(p.jobs.clone(), p.stages.clone(), expanded);
+    view()
+        .gap(px(10.0))
         .child(bar)
         .child(counts)
         .child((!notable.is_empty()).then(|| view().gap(px(4.0)).child(notable)))
@@ -383,8 +393,7 @@ fn pipeline_box(
 }
 
 /// "Show all N jobs by stage", then the jobs under their stage's name.
-fn all_jobs(jobs: Vec<Job>, stages: Vec<String>) -> AnyElement {
-    let expanded = signal(false);
+fn all_jobs(jobs: Vec<Job>, stages: Vec<String>, expanded: Signal<bool>) -> AnyElement {
     let total = jobs.len();
     dynamic(move || {
         if !expanded.get() {
@@ -482,7 +491,12 @@ fn job_row(j: &Job) -> View {
                 .min_w(px(0.0))
                 .flex_shrink(1.0),
         )
-        .child(label(detail, 12.0, DIM).flex_none())
+        .child(
+            label(detail, 12.0, DIM)
+                .truncate()
+                .min_w(px(0.0))
+                .flex_shrink(1.0),
+        )
         .child(view().flex_1())
         .child((failed && !url.is_empty()).then(|| {
             label("Log", 12.0, LINK)

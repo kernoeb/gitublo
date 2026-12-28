@@ -9,9 +9,9 @@ The project list is always on the left. The project you pick fills the rest.
 - **Project list**: your favourites first. **Changed** shows the projects with uncommitted changes in any worktree, the most recent first, with the number of changed files. **All** shows every project, grouped by the server of its `origin` remote, such as `github.com` or your GitLab server. Projects with no remote go in "Local only".
 - **Project names**: each project shows the name of its repository on the server, else the name of its folder. When 2 projects show the same name, such as one repository cloned twice, a grey hint tells them apart: the folder name, else the end of the folder path. Point at a project to see its folder.
 - **Groups and menu**: press a group's heading to fold it. Right-click a project to star it, move it to a category of your own, hide it or show it in Finder.
-- **Branches and worktrees**: each worktree, and each branch with an open merge request, with its pipeline: ✓ passed, ✕ failed, • running. A worktree whose branch is already merged, by a merge commit or a squash, says "merged" so you can clean it up.
+- **Branches and worktrees**: each worktree, and each branch with an open merge request, with its pipeline: ✓ passed, ✕ failed, • running. A branch with no merge request, such as `main`, shows its own latest pipeline. A worktree whose branch is already merged, by a merge commit or a squash, says "merged" so you can clean it up.
 - **Uncommitted changes and the whole branch**: the changes of the selected worktree, or every change of its branch since it left the default branch.
-- **History**: the commits of the branch, with their type, their authors and their profile pictures from GitLab, GitHub or Gravatar. Select a commit to read its full message and its files.
+- **History**: the commits of the branch, with their type, their authors and their profile pictures from GitLab, GitHub or Gravatar. A commit whose pipeline ran shows its state. Select a commit to read its full message and its files.
 - **Diffs down to the character**: one file at a time, unified or side by side, with changes highlighted by line, word or character. **Diff options** also hides whitespace changes, wraps long lines or shows the whole file. Gitublo keeps your choices.
 - **Automatic refresh**: Gitublo watches your repositories and updates as soon as a file changes, even when its window is in the background.
 - **Find anything**: press ⌘K, or click **Find a project**, to find a project, a branch, a merge request, one of the last 200 commits of each project, or an action. Letters can be skipped and one typo is forgiven: `gtblo` and `gitbulo` both find `gitublo`. Before you type, it lists the projects you opened lately, under **Recent**.
@@ -42,6 +42,8 @@ Gitublo reads the open merge requests of GitLab projects and the open pull reque
 
 Each branch shows the pipeline of its merge request. The merge request button at the top right, or ⇧⌘M, opens a panel with the description, the pipeline and what blocks the merge. For a big pipeline the panel shows a bar with one segment per stage, the counts of jobs, the failed and running jobs, and the full list of jobs by stage on request. The panel also shows the title and who merges what.
 
+A commit shows its pipeline too, with or without a merge request. Select the commit, then click the pipeline line under its date to see the stages and the jobs. Esc closes it, and ⌘O opens the pipeline on GitLab or GitHub.
+
 ![The merge request panel: its pipeline and its description](screenshots/merge-request.png)
 
 Gitublo makes these requests:
@@ -49,6 +51,8 @@ Gitublo makes these requests:
 - one per project, for the list of open merge requests
 - one more per merge request of a local branch, for its pipeline (2 on GitHub: the pull request, then its checks). For the project on screen, one more per open merge request.
 - when a project opens: one for its visibility (private, internal or public), at most once a day
+- for the project on screen: one for its last 100 pipelines on GitLab, or its last 50 GitHub Actions runs
+- when you select a commit: one for its pipeline (2 on GitLab for a commit that is not in that list), then again every 10 seconds while the pipeline runs. The jobs are read when you open the line. On GitHub this also finds the checks of other tools than Actions, which the list does not have.
 - when the merge request panel opens: the pipeline and its jobs (100 jobs per request), then again every 10 seconds while the pipeline runs
 - once per person: their profile picture. Gitublo keeps it on disk at the size it is drawn. See [Profile pictures](#profile-pictures).
 

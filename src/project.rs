@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gitublo_core::{
-    BranchBase, ChangeSummary, ChangedFile, Commit, FileStatus, MergeRequest, PipelineStatus,
-    Project, RemoteKind, Unpushed, Visibility,
+    BranchBase, ChangeSummary, ChangedFile, Commit, CommitPipelines, CommitStatus, FileStatus,
+    MergeRequest, PipelineStatus, Project, Unpushed, Visibility,
 };
 use nsh_base::{
     DiffInline, DiffLayout, DiffView, DiffViewApi, DiffViewClasses, DiffViewEvent, diff_view,
@@ -18,6 +18,7 @@ use nsh_base::{
 use nsh_core::element::desktop::title_bar as window_title_bar;
 use nsh_core::prelude::*;
 
+use crate::commit_pipeline;
 use crate::data::{self, BIG, Big, Diff, Files};
 use crate::icons;
 use crate::issue::{self, Issue};
@@ -204,12 +205,15 @@ struct LoadKey {
 /// The screen's state, shared by its parts.
 #[derive(Clone, Copy)]
 pub(crate) struct Screen {
-    id: Memo<String>,
     project: Memo<Option<Project>>,
     /// The server of the project: what avatars need, without the redraws of
     /// every change to the project.
     host: Memo<Option<String>>,
-    mrs: Memo<Rc<Vec<MergeRequest>>>,
+    /// The project's recent pipelines and those of its merge requests, for its
+    /// history and its branches.
+    pipelines: Memo<Rc<CommitPipelines>>,
+    /// The commit whose pipeline is unfolded, by sha.
+    unfolded: Signal<Option<String>>,
     rows: Memo<Rc<Vec<BranchRow>>>,
     row: Signal<Option<RowKey>>,
     current: Memo<Option<BranchRow>>,
@@ -307,13 +311,16 @@ impl Controls {
         }
     }
 
-    /// Closes the diff options or the merge request; false when neither shows.
+    /// Closes the diff options, the merge request or the commit's pipeline;
+    /// false when none shows.
     pub fn close_overlay(&self) -> bool {
         let s = self.screen;
         if s.menu.get_untracked() {
             s.menu.set(false);
         } else if s.panel.get_untracked() {
             s.panel.set(false);
+        } else if pipeline_unfolded(s) {
+            s.unfolded.set(None);
         } else {
             return false;
         }
@@ -365,6 +372,13 @@ pub fn project_screen(ctx: &Ctx, id: &str) -> View {
     keep_place(s);
     load_item(s);
     reveal_commit(s);
+    // A commit not pushed yet has no pipeline to ask for.
+    let commit = computed(move || match s.shown.get() {
+        Some(Item::Commit(sha)) if !is_unpushed(s, &sha) => Some(sha),
+        _ => None,
+    });
+    let listed = computed(move || commit.get().and_then(|sha| listed_pipeline(s, &sha)));
+    commit_pipeline::keep_read(ctx, s.project, commit, listed, s.unfolded);
     bind_keys(ctx, s);
     *ctx.screen.borrow_mut() = Some(Controls { screen: s });
     {
@@ -412,10 +426,6 @@ pub fn project_screen(ctx: &Ctx, id: &str) -> View {
 
 fn screen_state(ctx: &Ctx, id: &str) -> Screen {
     let projects = ctx.projects;
-    let id_memo = {
-        let id = id.to_owned();
-        computed(move || id.clone())
-    };
     let project = {
         let id = id.to_owned();
         computed(move || projects.with(|ps| ps.iter().find(|p| p.id == id).cloned()))
@@ -423,6 +433,13 @@ fn screen_state(ctx: &Ctx, id: &str) -> Screen {
     let mrs = {
         let (id, mrs) = (id.to_owned(), ctx.mrs);
         computed(move || Rc::new(mrs.with(|m| m.get(&id).cloned().unwrap_or_default())))
+    };
+    let pipelines = {
+        let (id, recent) = (id.to_owned(), ctx.recent_pipelines);
+        computed(move || {
+            let known = recent.with(|r| r.get(&id).cloned().unwrap_or_default());
+            Rc::new(mrs.with(|m| with_heads(known, m)))
+        })
     };
     let rows = computed(move || {
         let p = project.get();
@@ -476,10 +493,10 @@ fn screen_state(ctx: &Ctx, id: &str) -> Screen {
         })
     });
     Screen {
-        id: id_memo,
         project,
         host,
-        mrs,
+        pipelines,
+        unfolded: signal(None),
         rows,
         row,
         current,
@@ -1088,6 +1105,7 @@ fn branch_list(ctx: &Ctx, s: Screen) -> View {
         let q = s.branch_q.get();
         // The selected row's title is semibold: the list is drawn again.
         s.current.with(|_| ());
+        let pipelines = s.pipelines.get();
         let rows: Vec<BranchRow> = s
             .rows
             .with(|r| r.iter().filter(|r| r.matches(&q)).cloned().collect());
@@ -1099,7 +1117,14 @@ fn branch_list(ctx: &Ctx, s: Screen) -> View {
                     .py(px(6.0)),
             );
         }
-        view().child(rows.iter().map(|r| branch_row(s, r)).collect::<Vec<_>>())
+        view().child(
+            rows.iter()
+                .map(|r| {
+                    let own = r.branch.as_deref().and_then(|b| pipelines.of_branch(b));
+                    branch_row(s, r, own)
+                })
+                .collect::<Vec<_>>(),
+        )
     });
     // A server with no token: one calm line says why no merge request shows.
     let note = dynamic(move || {
@@ -1119,19 +1144,13 @@ fn branch_list(ctx: &Ctx, s: Screen) -> View {
         .child(note)
 }
 
-fn branch_badge(r: &BranchRow) -> View {
-    r.badge().map_or_else(
-        || {
-            view()
-                .size(px(14.0))
-                .flex_none()
-                .child(badge(Badge::Pipeline(None)))
-        },
-        |b| view().flex_none().child(badge(b)),
-    )
+/// The state of the branch's merge request, else of its own latest pipeline.
+fn branch_badge(r: &BranchRow, own: Option<PipelineStatus>) -> View {
+    let shown = r.badge().unwrap_or(Badge::Pipeline(own));
+    view().flex_none().child(badge(shown))
 }
 
-fn branch_row(s: Screen, r: &BranchRow) -> View {
+fn branch_row(s: Screen, r: &BranchRow, own: Option<PipelineStatus>) -> View {
     let key = r.key.clone();
     let selected = {
         let key = key.clone();
@@ -1157,7 +1176,7 @@ fn branch_row(s: Screen, r: &BranchRow) -> View {
     let handle = element_ref();
     s.branch_refs.with(|m| m.insert(key.clone(), handle));
     let test_id = format!("branch-{}", r.branch.as_deref().unwrap_or("detached"));
-    let badge_view = branch_badge(r);
+    let badge_view = branch_badge(r, own);
     let line2 = second.map(|text| {
         view()
             .flex_row()
@@ -1380,6 +1399,9 @@ struct Widths {
     age: Memo<f32>,
     /// Moves when the ages are to be read again.
     tick: Signal<u64>,
+    /// Whether a commit has a pipeline: the badges then have a column, so the
+    /// tags before it still end at the same place.
+    badges: Memo<bool>,
 }
 
 /// The faces column fits the row with the most authors, up to 3, so the tag
@@ -1448,7 +1470,19 @@ fn history(ctx: &Ctx, s: Screen) -> View {
                 age_width(&all, &rows)
             })
         };
-        let widths = Widths { faces, age, tick };
+        let badges = {
+            let (all, rows) = (all.clone(), rows.clone());
+            computed(move || {
+                rows.iter()
+                    .any(|r| listed_pipeline(s, &all[r.commit].sha).is_some())
+            })
+        };
+        let widths = Widths {
+            faces,
+            age,
+            tick,
+            badges,
+        };
         let host = s.host.get();
         let host = Rc::new(host);
         view().flex_1().min_h(px(0.0)).child(
@@ -1485,6 +1519,48 @@ fn history(ctx: &Ctx, s: Screen) -> View {
         )
     });
     view().flex_1().min_h(px(0.0)).child(list)
+}
+
+/// Adds the pipeline of each merge request to its last commit: the project's
+/// list does not have those of merged results, or of other tools than Actions.
+fn with_heads(mut known: CommitPipelines, mrs: &[MergeRequest]) -> CommitPipelines {
+    for m in mrs {
+        if let (Some(sha), Some(status)) = (&m.sha, m.pipeline) {
+            let id = m.pipeline_id;
+            known
+                .commits
+                .entry(sha.clone())
+                .or_insert(CommitStatus { status, id });
+        }
+    }
+    known
+}
+
+fn listed_pipeline(s: Screen, sha: &str) -> Option<CommitStatus> {
+    s.pipelines.with(|p| p.commits.get(sha).copied())
+}
+
+fn is_unpushed(s: Screen, sha: &str) -> bool {
+    s.marks.with(|m| {
+        m.unpushed
+            .as_ref()
+            .is_some_and(|u| u.shas.iter().any(|x| x == sha))
+    })
+}
+
+fn project_id(s: Screen) -> Option<String> {
+    s.project
+        .with_untracked(|p| p.as_ref().map(|p| p.id.clone()))
+}
+
+/// Whether the commit on screen shows its pipeline unfolded.
+fn pipeline_unfolded(s: Screen) -> bool {
+    s.unfolded.with_untracked(|u| {
+        u.as_ref().is_some_and(|u| {
+            s.shown
+                .with_untracked(|i| matches!(i, Some(Item::Commit(sha)) if sha == u))
+        })
+    })
 }
 
 /// The upstream a commit is not pushed to yet, "origin/main".
@@ -1569,6 +1645,7 @@ fn commit_row(
                 .tooltip(tip(names.join(", ")))
                 .test_id("commit-tag")
         }))
+        .child(commit_badge(s, cm.sha.clone(), widths.badges))
         // Faces only: names are long on forges, and the tooltip has them.
         .child(
             view()
@@ -1607,6 +1684,18 @@ fn commit_row(
                 .tooltip(tip(format!("Not pushed to {upstream}")))
                 .test_id("not-pushed")
         }))
+}
+
+/// The state of the commit's pipeline. A commit with none leaves its place empty.
+fn commit_badge(s: Screen, sha: String, column: Memo<bool>) -> AnyElement {
+    dynamic(move || {
+        let found = listed_pipeline(s, &sha);
+        column.get().then(|| {
+            view().w(px(14.0)).flex_none().child(
+                found.map(|p| badge(Badge::Pipeline(Some(p.status))).test_id("commit-badge")),
+            )
+        })
+    })
 }
 
 /// All the tags when they are short together, else the first and a count.
@@ -1718,17 +1807,9 @@ fn files_column(ctx: &Ctx, s: Screen) -> View {
         .child(file_list(s))
 }
 
-/// The commit in full: type and scope, subject, message, authors, date.
-fn commit_detail(ctx: &Ctx, s: Screen, sha: &str) -> View {
-    let Load::Ready(list) = s.commits.get() else {
-        return view().h(px(40.0)).border_b_1().border_color(hairline());
-    };
-    let Some(cm) = list.iter().find(|c| c.sha == sha) else {
-        return view().h(px(40.0)).border_b_1().border_color(hairline());
-    };
-    let host = s.host.get();
-    let body = reflow(&cm.body);
-    let totals = match files_of(s) {
+/// "3 files · +42 −7" for what is selected.
+fn totals(s: Screen) -> String {
+    match files_of(s) {
         Load::Ready(f) => {
             let (added, deleted) = f.files.iter().fold((0u32, 0u32), |(a, d), file| {
                 (a.saturating_add(file.added), d.saturating_add(file.deleted))
@@ -1746,7 +1827,20 @@ fn commit_detail(ctx: &Ctx, s: Screen, sha: &str) -> View {
             t
         }
         _ => String::new(),
+    }
+}
+
+/// The commit in full: type and scope, subject, message, authors, date.
+fn commit_detail(ctx: &Ctx, s: Screen, sha: &str) -> View {
+    let Load::Ready(list) = s.commits.get() else {
+        return view().h(px(40.0)).border_b_1().border_color(hairline());
     };
+    let Some(cm) = list.iter().find(|c| c.sha == sha) else {
+        return view().h(px(40.0)).border_b_1().border_color(hairline());
+    };
+    let host = s.host.get();
+    let body = reflow(&cm.body);
+    let totals = totals(s);
     let kind = cm.kind.clone();
     let tags = s.marks.with(|m| m.tags.get(&cm.sha).cloned());
     view()
@@ -1819,6 +1913,16 @@ fn commit_detail(ctx: &Ctx, s: Screen, sha: &str) -> View {
                 .child(label(totals, 11.0, DIM)),
         )
         .child(tags.map(|names| detail_tags(&names)))
+        .child(commit_pipeline::line(
+            ctx,
+            s.project,
+            &cm.sha,
+            {
+                let sha = cm.sha.clone();
+                computed(move || listed_pipeline(s, &sha))
+            },
+            s.unfolded,
+        ))
 }
 
 /// Every tag of the commit, on a line of its own under the date.
@@ -2672,7 +2776,19 @@ fn bind_keys(ctx: &Ctx, s: Screen) {
             ctx.edit_prefs(|p| p.diff.side_by_side = !p.diff.side_by_side);
         });
     }
+    let read = ctx.commit_pipelines;
     on_key("mod+o", move |_| {
+        // An unfolded pipeline is what the user looks at: open that one.
+        if pipeline_unfolded(s)
+            && !s.panel.get_untracked()
+            && let Some(sha) = s.unfolded.get_untracked()
+            && let Some(id) = project_id(s)
+            && let Some(url) = read
+                .with_untracked(|r| commit_pipeline::read_one(r, &id, &sha).map(|p| p.url.clone()))
+        {
+            open_in_browser(url);
+            return;
+        }
         let mr = s.current.get_untracked().and_then(|r| r.mr.map(|m| m.url));
         let project = s
             .project
@@ -2682,7 +2798,6 @@ fn bind_keys(ctx: &Ctx, s: Screen) {
             open_in_browser(url);
         }
     });
-    let _ = (s.id, s.mrs, RemoteKind::GitLab);
 }
 
 #[cfg(test)]

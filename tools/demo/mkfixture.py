@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Writes invented merge request JSON for GITUBLO_FORGE_FIXTURE, in the shapes
-glab api and gh api return. Usage: mkfixture.py <dir>"""
+glab api and gh api return. Usage: mkfixture.py <dir> [<demo home>]
+With the home mkdemo.sh made, the commits of shop-frontend get pipelines too."""
 import datetime
 import json
 import os
 import shutil
+import subprocess
 import sys
 
 out = sys.argv[1]
@@ -160,6 +162,41 @@ for iid, st in [(815, "failed"), (803, "success"), (798, "success"), (821, "runn
           {"id": 900 + iid, "status": st, "web_url": f"https://{GL}/acme/web/shop-frontend/-/pipelines/{900 + iid}",
            "duration": 180 if st != "running" else None, "started_at": ago(1)})
     write(f"{GL}/projects/acme/web/shop-frontend/pipelines/{900 + iid}/jobs.json", pj)
+
+# The pipelines of the commits: some have none, as when several are pushed at once.
+if len(sys.argv) > 2:
+    repo = os.path.join(sys.argv[2], "code/work/shop-frontend")
+    base = f"{GL}/projects/acme/web/shop-frontend/pipelines"
+
+    def shas(rev):
+        return subprocess.run(["git", "-C", repo, "log", "--first-parent", "--format=%H", rev],
+                              check=True, capture_output=True, text=True).stdout.split()
+
+    listed = []
+
+    def commit_pipeline(sha, ref, status):
+        n = 47000 - len(listed)
+        url = f"https://{GL}/acme/web/shop-frontend/-/pipelines/{n}"
+        listed.append({"id": n, "sha": sha, "ref": ref, "status": status, "web_url": url})
+        write(f"{base}/{n}.json", {"id": n, "status": status, "web_url": url,
+                                   "duration": 540 if status != "running" else None, "started_at": ago(0.1)})
+        names = ["build", "test", "lint", "deploy"]
+        states = {"failed": ["success", "failed", "failed", "created"],
+                  "running": ["success", "running", "success", "created"]}.get(status, ["success"] * 4)
+        write(f"{base}/{n}/jobs.json", [
+            {"id": 900000 + n * 10 + k, "name": name, "stage": name, "status": st,
+             "duration": 60 * (k + 1) if st in ("success", "failed") else None, "web_url": f"{url}/{k}"}
+            for k, (name, st) in enumerate(zip(names, states))])
+
+    main = shas("main")
+    branch = shas("origin/feat/search-suggestions")
+    for sha, status in zip([s for s in branch if s not in main], ["running", None, "failed"]):
+        if status:
+            commit_pipeline(sha, "feat/search-suggestions", status)
+    for sha, status in zip(main, ["success", "failed", "success", "success", None, "success", "canceled", "success"]):
+        if status:
+            commit_pipeline(sha, "main", status)
+    write(f"{base}.json", listed)
 
 # Profile pictures: Ann and Carl have one, Bea has none.
 import struct, zlib

@@ -37,7 +37,8 @@ pub use diff::{
 pub use discover::{discover, repository_of};
 pub use error::Error;
 pub use forge::{
-    Api, Fixture, ForgeError, github_avatars, gitlab_avatar, merge_requests, pipeline, visibility,
+    Api, Fixture, ForgeError, commit_pipeline, commit_pipelines, github_avatars, gitlab_avatar,
+    merge_requests, pipeline, visibility,
 };
 pub use http::{Downloads, Http, api_url, is_loopback_http};
 pub use model::*;

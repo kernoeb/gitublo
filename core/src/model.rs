@@ -1,5 +1,6 @@
 //! The data the UI shows. The UI depends only on these types.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -240,6 +241,50 @@ pub struct Pipeline {
     /// Stage names in the order they run.
     pub stages: Vec<String>,
     pub jobs: Vec<Job>,
+    /// False when the jobs were left out. A pipeline that only starts other
+    /// pipelines was read whole and still has none.
+    pub jobs_read: bool,
+}
+
+/// The latest pipeline of a commit, as the project's list of pipelines gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitStatus {
+    pub status: PipelineStatus,
+    /// GitLab's pipeline id. None on GitHub.
+    pub id: Option<u64>,
+}
+
+/// The recent pipelines of a project, by commit and by branch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommitPipelines {
+    /// By full sha.
+    pub commits: HashMap<String, CommitStatus>,
+    /// The latest pipeline of each branch, by branch name.
+    pub branches: HashMap<String, BranchPipeline>,
+}
+
+/// The latest pipeline that ran on a branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchPipeline {
+    pub sha: String,
+    /// GitLab's pipeline of the branch itself: a tag or another branch may have
+    /// a newer one on the same commit. None on GitHub.
+    pub own: Option<CommitStatus>,
+}
+
+impl CommitPipelines {
+    /// The latest pipeline that ran on `branch`.
+    #[must_use]
+    pub fn of_branch(&self, branch: &str) -> Option<PipelineStatus> {
+        let latest = self.branches.get(branch)?;
+        let commit = self.commits.get(&latest.sha);
+        // The commit's state is read more often, when it is the same pipeline.
+        match (latest.own, commit) {
+            (Some(own), Some(c)) if c.id != own.id => Some(own.status),
+            (Some(own), None) => Some(own.status),
+            (_, c) => c.map(|c| c.status),
+        }
+    }
 }
 
 /// Where a branch left the default branch, and how far it went since.

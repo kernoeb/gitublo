@@ -3,7 +3,7 @@
 //! when its branches move.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gitublo_core::{
-    Api, Avatars, Fixture, Http, Known, Lookups, MergeRequest, Pipeline, Project, Remote,
-    RemoteKind, Source, Visibility,
+    Api, Avatars, CommitPipelines, Fixture, Http, Known, Lookups, MergeRequest, Pipeline, Project,
+    Remote, RemoteKind, Source, Visibility,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -31,13 +31,16 @@ pub struct Target {
     pub remote: Remote,
     /// Its local branches: their merge requests get a pipeline status.
     pub branches: Vec<String>,
+    /// Also read the recent pipelines of its commits: the project on screen.
+    pub commits: bool,
 }
 
 impl Target {
-    /// Also reads the pipeline of every open merge request of the project,
-    /// for the project on screen: one more call each.
+    /// For the project on screen: also reads the pipelines of its commits (one
+    /// more call) and of every open merge request (one more call each).
     #[must_use]
-    pub fn with_branches(mut self, more: impl IntoIterator<Item = String>) -> Target {
+    pub fn on_screen(mut self, more: impl IntoIterator<Item = String>) -> Target {
+        self.commits = true;
         for b in more {
             if !self.branches.contains(&b) {
                 self.branches.push(b);
@@ -61,6 +64,7 @@ impl Target {
                 .iter()
                 .filter_map(|w| w.branch.clone())
                 .collect(),
+            commits: false,
         })
     }
 }
@@ -132,6 +136,15 @@ pub enum Ask {
         remote: Remote,
         mr: Box<MergeRequest>,
     },
+    /// The pipeline of a commit, with its jobs or not.
+    CommitPipeline {
+        id: String,
+        remote: Remote,
+        sha: String,
+        /// GitLab's id of that pipeline, when it is known.
+        pipeline: Option<u64>,
+        jobs: bool,
+    },
     /// The profile pictures of these people, `size` pixels square.
     Avatars {
         remote: Remote,
@@ -149,6 +162,8 @@ pub enum Detail {
     Visibility(String, Visibility),
     /// Project id and merge request number, and the pipeline or the error.
     Pipeline(String, u64, Result<Option<Pipeline>, String>),
+    /// Project id and commit sha, and the pipeline or the error.
+    CommitPipeline(String, String, Result<Option<Pipeline>, String>),
     /// Host and lowercase email, and the picture's file when there is one.
     Avatar(String, String, Option<PathBuf>),
 }
@@ -176,12 +191,33 @@ fn avatars_dir() -> PathBuf {
     crate::data::cache_dir().join("avatars")
 }
 
+/// Whether a later request replaces this one: only one commit is selected, and
+/// a running pipeline slower to read than its refresh would fill the queue.
+fn outdated(ask: &Ask, later: &VecDeque<Ask>) -> bool {
+    matches!(ask, Ask::CommitPipeline { .. })
+        && later
+            .iter()
+            .any(|a| matches!(a, Ask::CommitPipeline { .. }))
+}
+
 fn answer(api: &(dyn Api + Send + Sync), rx: &Receiver<Ask>, tx: &UnboundedSender<Detail>) {
     let mut seen = load_visibilities();
     let avatars = Avatars::new(avatars_dir());
-    while let Ok(ask) = rx.recv() {
+    let mut queue = VecDeque::new();
+    loop {
+        if queue.is_empty() {
+            let Ok(ask) = rx.recv() else { break };
+            queue.push_back(ask);
+        }
+        queue.extend(rx.try_iter());
         if tx.is_closed() {
             break;
+        }
+        let Some(ask) = queue.pop_front() else {
+            continue;
+        };
+        if outdated(&ask, &queue) {
+            continue;
         }
         match ask {
             Ask::Visibility { id, remote } => {
@@ -212,6 +248,26 @@ fn answer(api: &(dyn Api + Send + Sync), rx: &Receiver<Ask>, tx: &UnboundedSende
                     log::debug!("{} {}: {e}", remote.path, mr.reference());
                 }
                 let _ = tx.send(Detail::Pipeline(id, mr.number, found));
+            }
+            Ask::CommitPipeline {
+                id,
+                remote,
+                sha,
+                pipeline,
+                jobs,
+            } => {
+                // Without a token the line still shows a state from the cache:
+                // it has to hear that its jobs will not come.
+                let found = if api.available(remote.kind, &remote.host) {
+                    gitublo_core::commit_pipeline(api, &remote, &sha, pipeline, jobs)
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err(format!("no token for {}", remote.host))
+                };
+                if let Err(e) = &found {
+                    log::debug!("{} {sha}: {e}", remote.path);
+                }
+                let _ = tx.send(Detail::CommitPipeline(id, sha, found));
             }
             Ask::Avatars {
                 remote,
@@ -327,9 +383,16 @@ fn write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Merge requests read in one refresh, by project id, and the hosts with no
-/// token, whose merge requests stay unknown.
-pub type Fetched = (Vec<(String, Vec<MergeRequest>)>, Vec<String>);
+/// What one refresh read.
+#[derive(Default)]
+pub struct Fetched {
+    /// By project id.
+    pub merge_requests: Vec<(String, Vec<MergeRequest>)>,
+    /// The recent pipelines of the project on screen, by project id.
+    pub pipelines: Vec<(String, CommitPipelines)>,
+    /// The hosts with no token, whose merge requests stay unknown.
+    pub off: Vec<String>,
+}
 
 type Results = UnboundedSender<Fetched>;
 
@@ -434,15 +497,31 @@ fn refresh(
         .filter(|t| state.hosts.get(&(t.remote.kind, t.remote.host.clone())) == Some(&true))
         .collect();
     if targets.is_empty() {
-        let _ = tx.send((Vec::new(), off));
+        let _ = tx.send(Fetched {
+            off,
+            ..Fetched::default()
+        });
         return;
     }
     let next = AtomicUsize::new(0);
     let fetched = Mutex::new(Vec::new());
+    let pipelines = Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for _ in 0..WORKERS.min(targets.len()) {
             s.spawn(|| {
                 while let Some(t) = targets.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if t.commits {
+                        let pipelines = &pipelines;
+                        s.spawn(
+                            move || match gitublo_core::commit_pipelines(api, &t.remote) {
+                                Ok(found) => pipelines
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .push((t.id.clone(), found)),
+                                Err(e) => log::debug!("{} pipelines: {e}", t.remote.path),
+                            },
+                        );
+                    }
                     match gitublo_core::merge_requests(api, &t.remote, &t.branches) {
                         Ok(list) => fetched
                             .lock()
@@ -466,5 +545,40 @@ fn refresh(
         api.calls() - calls_before
     );
     store.save_merge_requests(&fetched);
-    let _ = tx.send((fetched, off));
+    let _ = tx.send(Fetched {
+        merge_requests: fetched,
+        pipelines: pipelines
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner),
+        off,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_commit_asked_for_is_read() {
+        let remote = Remote {
+            host: "gitlab.example.com".to_owned(),
+            path: "acme/shop".to_owned(),
+            kind: RemoteKind::GitLab,
+            web_url: String::new(),
+        };
+        let commit = || Ask::CommitPipeline {
+            id: "shop".to_owned(),
+            remote: remote.clone(),
+            sha: "aaa".to_owned(),
+            pipeline: None,
+            jobs: false,
+        };
+        let other = || Ask::Visibility {
+            id: "shop".to_owned(),
+            remote: remote.clone(),
+        };
+        assert!(outdated(&commit(), &VecDeque::from([other(), commit()])));
+        assert!(!outdated(&commit(), &VecDeque::from([other()])));
+        assert!(!outdated(&other(), &VecDeque::from([commit(), other()])));
+    }
 }

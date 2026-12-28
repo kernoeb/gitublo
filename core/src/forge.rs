@@ -1,13 +1,15 @@
 //! Open merge requests (GitLab) and pull requests (GitHub), read from their
 //! REST APIs. Every request is a GET.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, PathBuf};
 
 use serde::Deserialize;
 
 use crate::{
-    Job, MergeRequest, MergeStatus, Pipeline, PipelineStatus, Remote, RemoteKind, Visibility,
+    BranchPipeline, CommitPipelines, CommitStatus, Job, MergeRequest, MergeStatus, Pipeline,
+    PipelineStatus, Remote, RemoteKind, Visibility,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,14 +252,7 @@ fn github(
                     Ok(d) => m.merge_status = d.status(m.draft),
                     Err(e) => log::debug!("{} {}: {e}", remote.path, m.reference()),
                 }
-                let checks = api
-                    .get(
-                        RemoteKind::GitHub,
-                        &remote.host,
-                        &format!("{repo}/commits/{sha}/check-runs?per_page=100"),
-                    )
-                    .and_then(|b| json::<GhChecks>(&b));
-                match checks {
+                match github_check_runs(api, remote, sha) {
                     Ok(c) => m.pipeline = c.status(),
                     Err(e) => log::debug!("{} {}: {e}", remote.path, m.reference()),
                 }
@@ -546,6 +541,7 @@ impl GhChecks {
             duration,
             stages: vec!["checks".to_owned()],
             jobs,
+            jobs_read: true,
         })
     }
 }
@@ -641,22 +637,220 @@ pub fn pipeline(
             let Some(id) = mr.pipeline_id else {
                 return Ok(None);
             };
-            gitlab_pipeline_jobs(api, remote, id).map(Some)
+            gitlab_pipeline_detail(api, remote, id, true).map(Some)
         }
         RemoteKind::GitHub => {
             let Some(sha) = &mr.sha else { return Ok(None) };
-            let endpoint = format!(
-                "repos/{}/commits/{sha}/check-runs?per_page=100",
-                remote.path
-            );
-            let checks: GhChecks = json(&api.get(RemoteKind::GitHub, &remote.host, &endpoint)?)?;
-            Ok(checks.pipeline(&format!("{}/checks", mr.url)))
+            github_checks(api, remote, sha, &format!("{}/checks", mr.url))
         }
         RemoteKind::Other => Err(ForgeError::Unsupported),
     }
 }
 
-fn gitlab_pipeline_jobs(api: &dyn Api, remote: &Remote, id: u64) -> Result<Pipeline, ForgeError> {
+/// The pipeline of a commit. `id` is GitLab's, when the list of pipelines
+/// gave it: without it, one more call finds it. On GitLab the jobs are left
+/// out unless `jobs`, as they take a call of their own.
+///
+/// # Errors
+///
+/// When the pipeline or its jobs cannot be read, or the server does not have
+/// the commit.
+pub fn commit_pipeline(
+    api: &dyn Api,
+    remote: &Remote,
+    sha: &str,
+    id: Option<u64>,
+    jobs: bool,
+) -> Result<Option<Pipeline>, ForgeError> {
+    match remote.kind {
+        RemoteKind::GitLab => {
+            let id = if id.is_some() {
+                id
+            } else {
+                let endpoint = format!(
+                    "projects/{}/pipelines?sha={sha}&per_page=1",
+                    encode(&remote.path)
+                );
+                let list: Vec<GlListed> =
+                    json(&api.get(RemoteKind::GitLab, &remote.host, &endpoint)?)?;
+                // A fixture answers with the project's whole list.
+                list.iter().find(|p| p.sha == sha).map(|p| p.id)
+            };
+            id.map(|id| gitlab_pipeline_detail(api, remote, id, jobs))
+                .transpose()
+        }
+        RemoteKind::GitHub => {
+            let url = format!("{}/commit/{sha}/checks", remote.web_url);
+            github_checks(api, remote, sha, &url)
+        }
+        RemoteKind::Other => Err(ForgeError::Unsupported),
+    }
+}
+
+/// The recent pipelines of a project in one call: its last 100 pipelines on
+/// GitLab, its last 50 GitHub Actions runs on GitHub (12 KB each). Checks of
+/// other tools are not in that list: `commit_pipeline` reads them.
+///
+/// # Errors
+///
+/// When the list cannot be read.
+pub fn commit_pipelines(api: &dyn Api, remote: &Remote) -> Result<CommitPipelines, ForgeError> {
+    match remote.kind {
+        RemoteKind::GitLab => {
+            let endpoint = format!("projects/{}/pipelines?per_page=100", encode(&remote.path));
+            let list: Vec<GlListed> =
+                json(&api.get(RemoteKind::GitLab, &remote.host, &endpoint)?)?;
+            Ok(gitlab_listed(list))
+        }
+        RemoteKind::GitHub => {
+            let endpoint = format!(
+                "repos/{}/actions/runs?per_page={GH_RUNS}&exclude_pull_requests=true",
+                remote.path
+            );
+            let list: GhRuns = json(&api.get(RemoteKind::GitHub, &remote.host, &endpoint)?)?;
+            Ok(github_listed(list.workflow_runs))
+        }
+        RemoteKind::Other => Err(ForgeError::Unsupported),
+    }
+}
+
+/// GitHub Actions runs read per project.
+const GH_RUNS: usize = 50;
+
+/// A pipeline in GitLab's list, newest first.
+#[derive(Deserialize)]
+struct GlListed {
+    id: u64,
+    sha: String,
+    #[serde(rename = "ref")]
+    branch: Option<String>,
+    status: String,
+}
+
+fn gitlab_listed(list: Vec<GlListed>) -> CommitPipelines {
+    let mut out = CommitPipelines::default();
+    for p in list {
+        let Some(status) = gitlab_pipeline(&p.status) else {
+            continue;
+        };
+        let own = CommitStatus {
+            status,
+            id: Some(p.id),
+        };
+        if let Some(branch) = p.branch {
+            out.branches
+                .entry(branch)
+                .or_insert_with(|| BranchPipeline {
+                    sha: p.sha.clone(),
+                    own: Some(own),
+                });
+        }
+        out.commits.entry(p.sha).or_insert(own);
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct GhRuns {
+    workflow_runs: Vec<GhRun>,
+}
+
+/// A run of a GitHub Actions workflow, newest first in the list.
+#[derive(Deserialize)]
+struct GhRun {
+    workflow_id: u64,
+    head_sha: String,
+    head_branch: Option<String>,
+    #[serde(default)]
+    event: String,
+    status: String,
+    conclusion: Option<String>,
+}
+
+fn github_listed(list: Vec<GhRun>) -> CommitPipelines {
+    let mut out = CommitPipelines::default();
+    let mut seen = HashSet::new();
+    let mut checks: HashMap<String, Vec<GhCheckRun>> = HashMap::new();
+    // A full list may stop in the middle of its oldest commit: the runs it
+    // leaves out may have failed.
+    let cut = list
+        .last()
+        .filter(|_| list.len() >= GH_RUNS)
+        .map(|r| r.head_sha.clone());
+    for r in list {
+        // A pull request from a fork's `main` also says `main`.
+        if !r.event.starts_with("pull_request")
+            && let Some(branch) = &r.head_branch
+        {
+            out.branches
+                .entry(branch.clone())
+                .or_insert_with(|| BranchPipeline {
+                    sha: r.head_sha.clone(),
+                    own: None,
+                });
+        }
+        // A workflow started again on the same commit: only its last run counts.
+        if seen.insert((r.workflow_id, r.head_sha.clone(), r.head_branch, r.event)) {
+            checks.entry(r.head_sha).or_default().push(GhCheckRun {
+                id: 0,
+                name: String::new(),
+                status: r.status,
+                conclusion: r.conclusion,
+                started_at: None,
+                completed_at: None,
+                html_url: String::new(),
+            });
+        }
+    }
+    if let Some(cut) = cut
+        && checks.len() > 1
+    {
+        checks.remove(&cut);
+    }
+    for (sha, check_runs) in checks {
+        if let Some(status) = (GhChecks { check_runs }).status() {
+            out.commits.insert(sha, CommitStatus { status, id: None });
+        }
+    }
+    out
+}
+
+fn github_checks(
+    api: &dyn Api,
+    remote: &Remote,
+    sha: &str,
+    url: &str,
+) -> Result<Option<Pipeline>, ForgeError> {
+    Ok(github_check_runs(api, remote, sha)?.pipeline(url))
+}
+
+/// Every check run of a commit: one past the first 100 may have failed.
+fn github_check_runs(api: &dyn Api, remote: &Remote, sha: &str) -> Result<GhChecks, ForgeError> {
+    let first = format!(
+        "repos/{}/commits/{sha}/check-runs?per_page=100",
+        remote.path
+    );
+    let mut all: GhChecks = json(&api.get(RemoteKind::GitHub, &remote.host, &first)?)?;
+    let mut full = all.check_runs.len() == 100;
+    for page in 2..=JOB_PAGES {
+        if !full {
+            break;
+        }
+        let endpoint = format!("{first}&page={page}");
+        let more: GhChecks = json(&api.get(RemoteKind::GitHub, &remote.host, &endpoint)?)?;
+        full = more.check_runs.len() == 100;
+        all.check_runs.extend(more.check_runs);
+    }
+    Ok(all)
+}
+
+/// A GitLab pipeline, with its jobs when `with_jobs`.
+fn gitlab_pipeline_detail(
+    api: &dyn Api,
+    remote: &Remote,
+    id: u64,
+    with_jobs: bool,
+) -> Result<Pipeline, ForgeError> {
     #[derive(Deserialize)]
     struct GlPipelineDetail {
         status: String,
@@ -679,7 +873,7 @@ fn gitlab_pipeline_jobs(api: &dyn Api, remote: &Remote, id: u64) -> Result<Pipel
     let project = format!("projects/{}/pipelines/{id}", encode(&remote.path));
     let detail: GlPipelineDetail = json(&api.get(RemoteKind::GitLab, &remote.host, &project)?)?;
     let mut jobs: Vec<GlJob> = Vec::new();
-    for page in 1..=JOB_PAGES {
+    for page in 1..=if with_jobs { JOB_PAGES } else { 0 } {
         let endpoint = format!("{project}/jobs?per_page=100&page={page}");
         let list: Vec<GlJob> = json(&api.get(RemoteKind::GitLab, &remote.host, &endpoint)?)?;
         let full = list.len() == 100;
@@ -717,6 +911,7 @@ fn gitlab_pipeline_jobs(api: &dyn Api, remote: &Remote, id: u64) -> Result<Pipel
                 url: j.web_url,
             })
             .collect(),
+        jobs_read: with_jobs,
     })
 }
 
@@ -1176,6 +1371,143 @@ mod tests {
         assert_eq!(p.stages, ["checks"]);
         assert_eq!(p.jobs[1].status, Some(PipelineStatus::Failed));
         assert_eq!(p.url, "https://github.com/acme/billing-api/pull/45/checks");
+    }
+
+    #[test]
+    fn gitlab_pipelines_by_commit_and_branch() {
+        let api = Canned::new(&[
+            (
+                "projects/acme%2Fshop/pipelines?per_page=100",
+                r#"[{"id": 9, "sha": "bbb", "ref": "refs/merge-requests/4/head", "status": "running"},
+                    {"id": 8, "sha": "aaa", "ref": "main", "status": "success"},
+                    {"id": 7, "sha": "aaa", "ref": "main", "status": "failed"},
+                    {"id": 6, "sha": "000", "ref": "main", "status": "failed"}]"#,
+            ),
+            (
+                "projects/acme%2Fshop/pipelines?sha=old&per_page=1",
+                r#"[{"id": 3, "sha": "old", "ref": "main", "status": "success"}]"#,
+            ),
+            ("projects/acme%2Fshop/pipelines?sha=none&per_page=1", "[]"),
+            (
+                "projects/acme%2Fshop/pipelines?sha=other&per_page=1",
+                r#"[{"id": 9, "sha": "bbb", "ref": "main", "status": "running"}]"#,
+            ),
+            (
+                "projects/acme%2Fshop/pipelines/3",
+                r#"{"status": "success", "web_url": "https://g/p/3", "duration": 540, "started_at": null}"#,
+            ),
+        ]);
+        let r = remote(RemoteKind::GitLab, "gitlab.example.com", "acme/shop");
+        let found = commit_pipelines(&api, &r).unwrap();
+        // The newest pipeline of a commit wins.
+        assert_eq!(
+            found.commits.get("aaa"),
+            Some(&CommitStatus {
+                status: PipelineStatus::Passed,
+                id: Some(8)
+            })
+        );
+        assert_eq!(found.of_branch("main"), Some(PipelineStatus::Passed));
+        assert_eq!(found.commits["bbb"].status, PipelineStatus::Running);
+        assert_eq!(found.of_branch("feat/x"), None);
+
+        // Not in the list: found by its sha, and its jobs are not read.
+        let old = commit_pipeline(&api, &r, "old", None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!((old.id, old.duration), (Some(3), Some(540)));
+        assert_eq!((old.jobs.len(), old.jobs_read), (0, false));
+        assert_eq!(commit_pipeline(&api, &r, "none", None, false), Ok(None));
+        // The pipeline of another commit is not this one's.
+        assert_eq!(commit_pipeline(&api, &r, "other", None, false), Ok(None));
+    }
+
+    #[test]
+    fn a_branch_keeps_its_own_pipeline() {
+        let listed = |id, branch: &str, status: &str| GlListed {
+            id,
+            sha: "aaa".to_owned(),
+            branch: Some(branch.to_owned()),
+            status: status.to_owned(),
+        };
+        // A tag on the last commit of main has a newer pipeline, which failed.
+        let mut found = gitlab_listed(vec![
+            listed(9, "v1.0.0", "failed"),
+            listed(8, "main", "running"),
+        ]);
+        assert_eq!(found.commits["aaa"].status, PipelineStatus::Failed);
+        assert_eq!(found.of_branch("main"), Some(PipelineStatus::Running));
+        assert_eq!(found.of_branch("v1.0.0"), Some(PipelineStatus::Failed));
+        // The same pipeline read since, with the commit.
+        let status = PipelineStatus::Passed;
+        let read = CommitStatus {
+            status,
+            id: Some(8),
+        };
+        found.commits.insert("aaa".to_owned(), read);
+        assert_eq!(found.of_branch("main"), Some(status));
+    }
+
+    #[test]
+    fn github_checks_past_the_first_page_count() {
+        let page = |n: usize, conclusion: &str| {
+            let run = format!(r#"{{"status": "completed", "conclusion": "{conclusion}"}}"#);
+            format!(r#"{{"check_runs": [{}]}}"#, vec![run; n].join(","))
+        };
+        let (first, second) = (page(100, "success"), page(1, "failure"));
+        let endpoint = "repos/acme/site/commits/aaa/check-runs?per_page=100";
+        let next = format!("{endpoint}&page=2");
+        let api = Canned::new(&[(endpoint, first.as_str()), (next.as_str(), second.as_str())]);
+        let r = remote(RemoteKind::GitHub, "github.com", "acme/site");
+        let p = commit_pipeline(&api, &r, "aaa", None, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.status, Some(PipelineStatus::Failed));
+        assert_eq!(p.jobs.len(), 101);
+    }
+
+    #[test]
+    fn a_commit_cut_by_the_end_of_the_runs_has_no_status() {
+        let run = |sha: &str, workflow_id| GhRun {
+            workflow_id,
+            head_sha: sha.to_owned(),
+            head_branch: Some("main".to_owned()),
+            event: "push".to_owned(),
+            status: "completed".to_owned(),
+            conclusion: Some("success".to_owned()),
+        };
+        let mut list = vec![run("new", 1), run("cut", 1)];
+        assert_eq!(
+            github_listed(vec![run("new", 1), run("cut", 1)])
+                .commits
+                .len(),
+            2
+        );
+        for n in 2..=48 {
+            list.insert(0, run("new", n));
+        }
+        list.push(run("cut", 2));
+        assert_eq!(list.len(), GH_RUNS);
+        let found = github_listed(list);
+        assert!(found.commits.contains_key("new"));
+        assert!(!found.commits.contains_key("cut"));
+    }
+
+    #[test]
+    fn github_runs_by_commit_and_branch() {
+        let api = Canned::new(&[(
+            "repos/acme/site/actions/runs?per_page=50&exclude_pull_requests=true",
+            r#"{"workflow_runs": [
+                {"workflow_id": 1, "head_sha": "fork", "head_branch": "main", "event": "pull_request", "status": "completed", "conclusion": "failure"},
+                {"workflow_id": 1, "head_sha": "aaa", "head_branch": "main", "event": "push", "status": "completed", "conclusion": "success"},
+                {"workflow_id": 1, "head_sha": "aaa", "head_branch": "main", "event": "push", "status": "completed", "conclusion": "failure"},
+                {"workflow_id": 2, "head_sha": "aaa", "head_branch": "main", "event": "push", "status": "in_progress", "conclusion": null}]}"#,
+        )]);
+        let r = remote(RemoteKind::GitHub, "github.com", "acme/site");
+        let found = commit_pipelines(&api, &r).unwrap();
+        // The first workflow passed on its last run, the other still runs.
+        assert_eq!(found.of_branch("main"), Some(PipelineStatus::Running));
+        assert_eq!(found.commits["fork"].status, PipelineStatus::Failed);
     }
 
     #[test]

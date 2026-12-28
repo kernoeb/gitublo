@@ -2,6 +2,7 @@
 
 mod add_sheet;
 mod adding;
+mod commit_pipeline;
 pub mod data;
 mod diff_menu;
 mod first_run;
@@ -34,7 +35,10 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use gitublo_core::{Pipeline, Project, Remote, Visibility};
+use gitublo_core::{
+    CommitPipelines, CommitStatus, MergeRequest, Pipeline, PipelineStatus, Project, Remote,
+    Visibility,
+};
 use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
@@ -104,6 +108,10 @@ pub(crate) struct Ctx {
     read_open: Rc<RefCell<HashSet<String>>>,
     /// Pipelines with their jobs, by project id and merge request number.
     pub pipelines: Signal<Pipelines>,
+    /// The recent pipelines of the projects opened, by project id.
+    pub recent_pipelines: Signal<HashMap<String, CommitPipelines>>,
+    /// The pipelines of the commits selected, by project id and sha.
+    pub commit_pipelines: Signal<commit_pipeline::Read>,
     /// The current scan's cache, which keeps the merge requests too.
     store: Rc<RefCell<Option<Arc<CacheStore>>>>,
     /// What the project about to open shows first: a result of the palette
@@ -207,7 +215,7 @@ impl Ctx {
                 })
                 .unwrap_or_default()
         });
-        Some(target.with_branches(branches))
+        Some(target.on_screen(branches))
     }
 
     /// Asks for the merge requests of one project, with their pipelines.
@@ -247,11 +255,29 @@ impl Ctx {
     }
 
     /// Asks for the pipeline of a merge request, with its jobs.
-    pub fn ask_pipeline(&self, id: &str, remote: Remote, mr: gitublo_core::MergeRequest) {
+    pub fn ask_pipeline(&self, id: &str, remote: Remote, mr: MergeRequest) {
         let _ = self.ask.send(forge::Ask::Pipeline {
             id: id.to_owned(),
             remote,
             mr: Box::new(mr),
+        });
+    }
+
+    /// Asks for the pipeline of a commit, with its jobs or not.
+    pub fn ask_commit_pipeline(
+        &self,
+        id: &str,
+        remote: Remote,
+        sha: String,
+        pipeline: Option<u64>,
+        jobs: bool,
+    ) {
+        let _ = self.ask.send(forge::Ask::CommitPipeline {
+            id: id.to_owned(),
+            remote,
+            sha,
+            pipeline,
+            jobs,
         });
     }
 
@@ -508,6 +534,8 @@ pub fn App() -> impl IntoElement {
         asked_pictures: Rc::new(RefCell::new(HashSet::new())),
         read_open: Rc::new(RefCell::new(HashSet::new())),
         pipelines: signal(HashMap::new()),
+        recent_pipelines: signal(HashMap::new()),
+        commit_pipelines: signal(HashMap::new()),
         store: Rc::new(RefCell::new(None)),
         focus: Rc::new(RefCell::new(None)),
         help: signal(false),
@@ -533,14 +561,39 @@ pub fn App() -> impl IntoElement {
     add_sheet::find_suggestions(&ctx);
     launch::listen(&ctx);
     {
-        let (mrs, off) = (ctx.mrs, ctx.forge_off);
+        let (mrs, off, recent) = (ctx.mrs, ctx.forge_off, ctx.recent_pipelines);
         let ctx = ctx.clone();
         spawn(async move {
-            while let Some((fetched, hosts)) = forge_rx.recv().await {
+            // The last list of each project, as the server gave it.
+            let mut lists: HashMap<String, CommitPipelines> = HashMap::new();
+            while let Some(forge::Fetched {
+                merge_requests: fetched,
+                pipelines,
+                off: hosts,
+            }) = forge_rx.recv().await
+            {
                 // The first list of the open project names its branches: read
                 // them again, each with its pipeline.
                 let open = ctx.open.get_untracked();
                 let has_open = fetched.iter().any(|(id, _)| Some(id) == open.as_ref());
+                let listed: HashSet<String> = pipelines.iter().map(|(id, _)| id.clone()).collect();
+                let mut pipelines: HashMap<String, CommitPipelines> = pipelines
+                    .into_iter()
+                    .map(|(id, mut found)| {
+                        let before = lists.insert(id.clone(), found.clone());
+                        if let Some(before) = before {
+                            recent.with_untracked(|r| {
+                                keep_other_checks(&mut found, &before, r.get(&id));
+                            });
+                        }
+                        (id, found)
+                    })
+                    .collect();
+                for (id, list) in &fetched {
+                    if Some(id) == open.as_ref() {
+                        add_heads(pipelines.entry(id.clone()).or_default(), list);
+                    }
+                }
                 // A refresh that finds the same merge requests changes nothing.
                 let fetched: Vec<_> = mrs.with_untracked(|m| {
                     fetched
@@ -551,6 +604,10 @@ pub fn App() -> impl IntoElement {
                 batch(|| {
                     if !fetched.is_empty() {
                         mrs.update(|m| m.extend(fetched));
+                    }
+                    for (id, found) in pipelines {
+                        let whole = listed.contains(&id);
+                        take_recent(recent, id, found, whole);
                     }
                     if off.with_untracked(|o| *o != hosts) {
                         off.set(hosts);
@@ -675,6 +732,75 @@ pub fn App() -> impl IntoElement {
         .content(content)
 }
 
+/// Forgets the states that were still running: a new list has those that still
+/// matter, and one past its end would seem to run for ever.
+fn drop_running(known: &mut CommitPipelines) {
+    known.commits.retain(|_, c| !still_runs(c.status));
+    known
+        .branches
+        .retain(|_, b| b.own.is_none_or(|c| !still_runs(c.status)));
+}
+
+fn still_runs(status: PipelineStatus) -> bool {
+    matches!(status, PipelineStatus::Running | PipelineStatus::Pending)
+}
+
+/// GitHub's list has only Actions runs: a commit read on its own may have a
+/// worse state, from another tool. That state stays until the list says
+/// something new about the commit, unless it was still running.
+fn keep_other_checks(
+    found: &mut CommitPipelines,
+    before: &CommitPipelines,
+    known: Option<&CommitPipelines>,
+) {
+    found.commits.retain(|sha, now| {
+        let ended = known
+            .and_then(|k| k.commits.get(sha))
+            .is_some_and(|k| !still_runs(k.status));
+        now.id.is_some() || !ended || before.commits.get(sha) != Some(now)
+    });
+}
+
+/// Puts the pipeline just read of each merge request on its last commit,
+/// unless the list has a newer one. Without it, a state read when the commit
+/// was selected would stay.
+fn add_heads(found: &mut CommitPipelines, mrs: &[MergeRequest]) {
+    for m in mrs {
+        let (Some(sha), Some(status)) = (&m.sha, m.pipeline) else {
+            continue;
+        };
+        let id = m.pipeline_id;
+        if found.commits.get(sha).is_none_or(|listed| listed.id <= id) {
+            found
+                .commits
+                .insert(sha.clone(), CommitStatus { status, id });
+        }
+    }
+}
+
+/// Adds pipelines to those known: a commit past the end of the new list keeps
+/// the state it had. `whole` when `found` is a new list, not one commit.
+fn take_recent(
+    recent: Signal<HashMap<String, CommitPipelines>>,
+    id: String,
+    found: CommitPipelines,
+    whole: bool,
+) {
+    let mut all = recent
+        .with_untracked(|r| r.get(&id).cloned())
+        .unwrap_or_default();
+    if whole {
+        drop_running(&mut all);
+    }
+    all.commits.extend(found.commits);
+    all.branches.extend(found.branches);
+    if recent.with_untracked(|r| r.get(&id) != Some(&all)) {
+        recent.update(|r| {
+            r.insert(id, all);
+        });
+    }
+}
+
 /// Puts what the details thread found where the views read it.
 fn take_detail(ctx: &Ctx, d: forge::Detail) {
     match d {
@@ -692,6 +818,26 @@ fn take_detail(ctx: &Ctx, d: forge::Detail) {
                 .with_untracked(|m| m.get(&key) != Some(&found))
             {
                 ctx.pipelines.update(|m| {
+                    m.insert(key, found);
+                });
+            }
+        }
+        forge::Detail::CommitPipeline(id, sha, found) => {
+            // The history shows the same state as the commit's details.
+            if let Ok(Some(p)) = &found
+                && let Some(status) = p.status
+            {
+                let status = CommitStatus { status, id: p.id };
+                let mut one = CommitPipelines::default();
+                one.commits.insert(sha.clone(), status);
+                take_recent(ctx.recent_pipelines, id.clone(), one, false);
+            }
+            let key = (id, sha);
+            if ctx
+                .commit_pipelines
+                .with_untracked(|m| m.get(&key) != Some(&found))
+            {
+                ctx.commit_pipelines.update(|m| {
                     m.insert(key, found);
                 });
             }
@@ -907,5 +1053,80 @@ fn apply(ctx: &Ctx, events: Vec<Event>, started: Instant) {
     });
     if refresh {
         ctx.refresh_merge_requests();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(sha: &str, status: PipelineStatus, id: Option<u64>) -> CommitPipelines {
+        let mut out = CommitPipelines::default();
+        out.commits
+            .insert(sha.to_owned(), CommitStatus { status, id });
+        out
+    }
+
+    #[test]
+    fn the_same_list_keeps_the_checks_of_other_tools() {
+        use PipelineStatus::{Failed, Passed, Running};
+        let kept = |before, now, known, id| {
+            let mut found = one("a", now, id);
+            keep_other_checks(
+                &mut found,
+                &one("a", before, id),
+                Some(&one("a", known, id)),
+            );
+            found.commits.is_empty()
+        };
+        assert!(kept(Passed, Passed, Failed, None));
+        // The runs changed, the commit was still running, or it is GitLab.
+        assert!(!kept(Failed, Passed, Failed, None));
+        assert!(!kept(Passed, Passed, Running, None));
+        assert!(!kept(Passed, Passed, Failed, Some(3)));
+    }
+
+    #[test]
+    fn a_new_list_forgets_what_was_running() {
+        use PipelineStatus::{Passed, Pending, Running};
+        let mut known = one("a", Running, Some(1));
+        known.commits.extend(one("b", Pending, None).commits);
+        known.commits.extend(one("c", Passed, Some(3)).commits);
+        drop_running(&mut known);
+        assert_eq!(known, one("c", Passed, Some(3)));
+    }
+
+    #[test]
+    fn a_merge_request_gives_its_commit_the_newest_state() {
+        use PipelineStatus::{Failed, Passed};
+        let state = |listed, head| {
+            let mut found = one("a", Passed, listed);
+            add_heads(&mut found, &[merge_request("a", Failed, head)]);
+            found.commits["a"].status
+        };
+        assert_eq!(state(Some(5), Some(6)), Failed);
+        assert_eq!(state(Some(7), Some(6)), Passed);
+        assert_eq!(state(None, None), Failed);
+    }
+
+    fn merge_request(sha: &str, status: PipelineStatus, id: Option<u64>) -> MergeRequest {
+        MergeRequest {
+            forge: gitublo_core::RemoteKind::GitLab,
+            number: 1,
+            title: String::new(),
+            description: String::new(),
+            url: String::new(),
+            source_branch: "feat/x".to_owned(),
+            target_branch: "main".to_owned(),
+            from_fork: false,
+            draft: false,
+            author: String::new(),
+            merge_status: gitublo_core::MergeStatus::Unknown,
+            pipeline: Some(status),
+            pipeline_id: id,
+            pipeline_url: None,
+            sha: Some(sha.to_owned()),
+            updated_at: 0,
+        }
     }
 }
