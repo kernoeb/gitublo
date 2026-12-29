@@ -442,7 +442,15 @@ fn toggle_panel(s: Screen) {
 
 pub fn project_screen(ctx: &Ctx, id: &str) -> View {
     let s = screen_state(ctx, id);
-    load_row(ctx, s, std::time::Instant::now());
+    // The project's folder was not there at the last load.
+    let missing = signal(false);
+    load_row(ctx, s, missing, std::time::Instant::now());
+    {
+        let (reloads, id) = (ctx.reloads, id.to_owned());
+        look_again(ctx.progress, missing, move || {
+            reloads.update(|r| *r.entry(id.clone()).or_default() += 1);
+        });
+    }
     keep_place(s);
     load_item(s);
     reveal_commit(s);
@@ -468,15 +476,17 @@ pub fn project_screen(ctx: &Ctx, id: &str) -> View {
     if let Some(focus) = ctx.focus.take() {
         Controls { screen: s }.show(focus);
     }
-    let exists = computed(move || s.project.with(Option::is_some));
+    let exists = computed(move || s.project.with(Option::is_some) && !missing.get());
     let ctx2 = ctx.clone();
+    // A project's id is its path.
+    let path = PathBuf::from(id);
     view()
         .flex_1()
         .min_w(px(0.0))
         .relative()
         .child(dynamic(move || {
             if !exists.get() {
-                return gone();
+                return gone(&path);
             }
             let ctx = ctx2.clone();
             view()
@@ -732,7 +742,7 @@ fn keep_item(
 
 /// Loads the history, the uncommitted changes and the branch's base of the
 /// selected row, again when the watcher reloads it.
-fn load_row(ctx: &Ctx, s: Screen, opened: std::time::Instant) {
+fn load_row(ctx: &Ctx, s: Screen, missing: Signal<bool>, opened: std::time::Instant) {
     // Loads can end in any order: only the one started last may land.
     let generation = Rc::new(Cell::new(0u64));
     let last_row = Rc::new(std::cell::RefCell::new(None::<RowKey>));
@@ -758,13 +768,23 @@ fn load_row(ctx: &Ctx, s: Screen, opened: std::time::Instant) {
         let (folder, branch, worktree) = (k.folder.clone(), k.branch.clone(), k.is_worktree);
         let row = k.row.clone();
         let latest = generation.clone();
-        let remote = untracked(|| {
-            s.project
-                .with(|p| p.as_ref().and_then(|p| p.remote.clone()))
-        });
+        let Some(p) = s.project.get_untracked() else {
+            return;
+        };
+        let (id, home, remote) = (p.id, p.path, p.remote);
         let ctx = ctx.clone();
         let timed = timed.clone();
         spawn(async move {
+            let (gone, moved) = lost_folders(home, folder.clone()).await;
+            if latest.get() != current {
+                return;
+            }
+            missing.set(gone);
+            if gone || moved {
+                // Git would only fail: the loader takes it off the list instead.
+                ctx.reload_project(&id);
+                return;
+            }
             let loaded = blocking(move || {
                 let rev = match (&branch, worktree) {
                     (Some(b), true) => Some(format!("refs/heads/{b}")),
@@ -823,6 +843,23 @@ fn load_row(ctx: &Ctx, s: Screen, opened: std::time::Instant) {
                 );
             }
         });
+    });
+}
+
+/// Whether the project's folder is gone, and whether the row's own folder is.
+async fn lost_folders(project: PathBuf, row: PathBuf) -> (bool, bool) {
+    blocking(move || (data::is_gone(&project), !row.exists()))
+        .await
+        .unwrap_or_default()
+}
+
+/// Loads a missing project again when a scan ends: its folder may be back, and
+/// a project equal to the one on the list reloads nothing by itself.
+fn look_again(progress: Signal<crate::Progress>, missing: Signal<bool>, load: impl Fn() + 'static) {
+    effect(move || {
+        if progress.with(|p| p.done) && missing.get_untracked() {
+            untracked(&load);
+        }
     });
 }
 
@@ -915,13 +952,22 @@ fn reveal_commit(s: Screen) {
     });
 }
 
-fn gone() -> View {
+fn gone(path: &std::path::Path) -> View {
     view().flex_1().child(bar_row()).child(
-        view().flex_1().items_center().justify_center().child(label(
-            "This repository is no longer there",
-            13.0,
-            DIM,
-        )),
+        view()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .p(px(24.0))
+            .bg(c(BG))
+            .test_id("project-gone")
+            .child(icons::finder(24.0, c(MUTED)))
+            .child(
+                label("This repository is no longer there", 13.0, FG2)
+                    .font_weight(FontWeight::MEDIUM),
+            )
+            .child(mono(tilde(path), 12.0, DIM)),
     )
 }
 
@@ -3270,6 +3316,26 @@ mod tests {
         assert_eq!(shown.get_untracked(), Some(Item::Uncommitted));
         changes.set(files(3));
         assert_eq!(shown.get_untracked(), Some(Item::Uncommitted));
+    }
+
+    #[test]
+    fn a_missing_project_loads_again_when_a_scan_ends() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let scan = |done| crate::Progress { loaded: true, done };
+        let (progress, missing) = (signal(scan(false)), signal(false));
+        let loads = Rc::new(Cell::new(0));
+        let count = loads.clone();
+        look_again(progress, missing, move || count.set(count.get() + 1));
+
+        progress.set(scan(true));
+        assert_eq!(loads.get(), 0);
+
+        missing.set(true);
+        progress.set(scan(false));
+        assert_eq!(loads.get(), 0);
+        progress.set(scan(true));
+        assert_eq!(loads.get(), 1);
     }
 
     #[test]

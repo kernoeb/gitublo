@@ -385,6 +385,36 @@ fn watcher_with_many_repos_reports_the_right_one() {
     assert!(rx.recv_timeout(Duration::from_millis(600)).is_err());
 }
 
+// inotify says nothing when a parent of the watched folder moves.
+#[cfg(target_os = "macos")]
+#[test]
+fn watcher_reports_the_repos_of_a_moved_parent_folder() {
+    // One repository is watched itself, 20 through their parent folders.
+    for count in [1, 20] {
+        let t = tempfile::tempdir().unwrap();
+        let mut projects = Vec::new();
+        for i in 0..count {
+            let repo = init(&t.path().join(format!("top/group{}/r{i}", i % 3)));
+            commit(&repo, "a.txt", "a\n", "chore: init");
+            projects.push(load_project(&repo).unwrap());
+        }
+        let (mut w, rx) = Watcher::channel(Duration::from_millis(150)).unwrap();
+        w.set_projects(&projects).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        while rx.try_recv().is_ok() {}
+
+        fs::rename(t.path().join("top/group0"), t.path().join("top/moved")).unwrap();
+        let mut told = Vec::new();
+        while let Ok(id) = rx.recv_timeout(Duration::from_secs(2)) {
+            told.push(id);
+        }
+        told.sort();
+        let mut gone: Vec<String> = projects.iter().step_by(3).map(|p| p.id.clone()).collect();
+        gone.sort();
+        assert_eq!(told, gone, "{count} repositories");
+    }
+}
+
 #[test]
 fn commit_files_and_the_whole_branch() {
     let t = tempfile::tempdir().unwrap();

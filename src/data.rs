@@ -194,6 +194,11 @@ impl Loader {
     pub fn forget(&self, id: &str) {
         let _ = self.0.send(Msg::Forget(id.to_owned()));
     }
+
+    /// Reads a project again, as when the watcher says it changed.
+    pub fn reload(&self, id: &str) {
+        let _ = self.0.send(Msg::Changed(id.to_owned()));
+    }
 }
 
 /// Starts the loader thread: discovery under `roots`, the `extra` projects
@@ -311,6 +316,12 @@ pub fn root_name(named: &[(PathBuf, String)], path: &Path) -> Option<String> {
         .map(|(_, n)| n.clone())
 }
 
+/// Whether the folder of a project moved, or is no longer a repository.
+#[must_use]
+pub fn is_gone(path: &Path) -> bool {
+    !path.join(".git").is_dir()
+}
+
 /// Reloads a project each time the watcher says it changed, and sends it.
 fn watch(
     options: &ScanOptions,
@@ -365,7 +376,7 @@ fn watch(
                 projects.insert(id, p.clone());
                 (Event::Changed(Box::new(p)), moved)
             }
-            Err(_) if !old.path.join(".git").is_dir() => {
+            Err(_) if is_gone(&old.path) => {
                 projects.remove(&id);
                 (Event::Removed(id), true)
             }

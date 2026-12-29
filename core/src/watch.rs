@@ -131,6 +131,13 @@ impl Watcher {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for path in &event.paths {
                 let Some((root, id)) = owner(&targets, path) else {
+                    // A parent folder moved or deleted takes its repositories along.
+                    for (_, id) in targets
+                        .iter()
+                        .filter(|(root, _)| root.starts_with(path) && !root.exists())
+                    {
+                        let _ = event_tx.send(Msg::Changed(id.clone()));
+                    }
                     continue;
                 };
                 if event_ignored.skip(root, path) {

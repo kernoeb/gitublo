@@ -401,6 +401,13 @@ impl Ctx {
         self.rescans.update(|n| *n += 1);
     }
 
+    /// Reads one project again: it leaves the list when its folder is gone.
+    fn reload_project(&self, id: &str) {
+        if let Some(loader) = self.loader.borrow().as_ref() {
+            loader.reload(id);
+        }
+    }
+
     fn drop_from_index(&self, id: &str) {
         let _ = self.indexer.send(search::IndexJob::Drop(id.to_owned()));
     }
