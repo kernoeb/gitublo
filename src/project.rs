@@ -101,6 +101,14 @@ struct Pick {
     item: Item,
 }
 
+/// The file on screen: a reload keeps it, wherever new files land in the list.
+#[derive(Clone, PartialEq, Debug)]
+struct FilePick {
+    path: String,
+    /// Picked by the user: it stays when the filter hides it.
+    by_hand: bool,
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) struct BranchRow {
     pub key: RowKey,
@@ -234,7 +242,7 @@ pub(crate) struct Screen {
     item: Signal<Option<Pick>>,
     shown: Memo<Option<Item>>,
     item_files: Signal<Load<Rc<Files>>>,
-    file: Signal<Option<String>>,
+    file: Signal<Option<FilePick>>,
     pub panel: Signal<bool>,
     pub menu: Signal<bool>,
     branch_q: Signal<String>,
@@ -356,6 +364,13 @@ fn pick_row(s: Screen, key: RowKey) {
         s.item.set(None);
         s.file.set(None);
     });
+}
+
+fn pick_file(s: Screen, path: String) {
+    s.file.set(Some(FilePick {
+        path,
+        by_hand: true,
+    }));
 }
 
 fn pick_item(s: Screen, item: Item) {
@@ -718,6 +733,8 @@ fn keep_place(s: Screen) {
         }
     });
     keep_item(s.shown, s.loaded, s.key, s.item);
+    let shown = computed(move || shown_file(s).map(|f| f.path));
+    keep_file(shown, s.loaded, s.key, s.file);
 }
 
 /// Records the item shown as the row's pick once the row's data is in.
@@ -736,6 +753,27 @@ fn keep_item(
         let pick = Pick { row, item: shown };
         if item.with(|p| p.as_ref() != Some(&pick)) {
             untracked(|| item.set(Some(pick)));
+        }
+    });
+}
+
+/// Records the file shown once the row's data is in, so that a file that
+/// starts to change above it in the list does not take its place.
+fn keep_file(
+    shown: Memo<Option<String>>,
+    loaded: Signal<Option<RowKey>>,
+    key: Memo<Option<LoadKey>>,
+    file: Signal<Option<FilePick>>,
+) {
+    effect(move || {
+        let Some(path) = shown.get() else { return };
+        let Some(row) = loaded.get() else { return };
+        if key.with(|k| k.as_ref().map(|k| &k.row) != Some(&row)) {
+            return;
+        }
+        if file.with(|f| f.as_ref().map(|f| &f.path) != Some(&path)) {
+            let by_hand = false;
+            untracked(|| file.set(Some(FilePick { path, by_hand })));
         }
     });
 }
@@ -888,7 +926,20 @@ fn load_item(s: Screen) {
         // one keeps them on screen until the new ones come.
         let again = (folder.clone(), target.clone());
         if last.borrow().as_ref() != Some(&again) {
-            untracked(|| s.item_files.set(Load::Loading));
+            // A branch that got a commit is still the item on screen: its file
+            // stays. Another item's file may be the one of the item before.
+            let same_branch = matches!(
+                (&*last.borrow(), &again),
+                (Some((was, Target::Branch(_))), (now, Target::Branch(_))) if was == now
+            );
+            untracked(|| {
+                batch(|| {
+                    s.item_files.set(Load::Loading);
+                    if !same_branch {
+                        s.file.set(None);
+                    }
+                });
+            });
             *last.borrow_mut() = Some(again);
         }
         let latest = generation.clone();
@@ -2193,19 +2244,26 @@ fn visible_files(files: &[ChangedFile], query: &str) -> Vec<usize> {
         .collect()
 }
 
-/// The file the diff shows: the one picked, else the first the filter keeps.
+/// The file the diff shows.
 fn shown_file(s: Screen) -> Option<ChangedFile> {
     let Load::Ready(files) = files_of(s) else {
         return None;
     };
-    let picked = s.file.get();
-    if let Some(f) = picked.and_then(|p| files.files.iter().find(|f| f.path == p)) {
-        return Some(f.clone());
-    }
-    let first = s
-        .file_q
-        .with(|q| visible_files(&files.files, q).first().copied());
-    first.map(|i| files.files[i].clone())
+    let at = s
+        .file
+        .with(|f| s.file_q.with(|q| choose_file(&files.files, f.as_ref(), q)));
+    at.map(|i| files.files[i].clone())
+}
+
+/// The file to show, by index: the one on screen while it is still there, else
+/// the first the filter keeps.
+fn choose_file(files: &[ChangedFile], file: Option<&FilePick>, query: &str) -> Option<usize> {
+    let kept = visible_files(files, query);
+    file.and_then(|f| {
+        let at = files.iter().position(|c| c.path == f.path)?;
+        (f.by_hand || kept.contains(&at)).then_some(at)
+    })
+    .or_else(|| kept.first().copied())
 }
 
 fn file_list(s: Screen) -> View {
@@ -2274,7 +2332,7 @@ fn file_row(s: Screen, f: &ChangedFile) -> View {
         )
         .tooltip(tip(f.path.clone()))
         .on_press(move || {
-            s.file.set(Some(path.clone()));
+            pick_file(s, path.clone());
             s.pane.set(Pane::Files);
         })
         .child(
@@ -2323,6 +2381,8 @@ fn file_diff(s: Screen) -> Signal<Load<Diff>> {
     let diff = signal(Load::<Diff>::Loading);
     let generation = Rc::new(Cell::new(0u64));
     let last_image = Rc::new(std::cell::RefCell::new(None::<(Option<Item>, String)>));
+    // Only another file reads the diff again, not the record of the one shown.
+    let shown = computed(move || shown_file(s));
     effect(move || {
         let current = generation.get() + 1;
         generation.set(current);
@@ -2335,7 +2395,7 @@ fn file_diff(s: Screen) -> Signal<Load<Diff>> {
             }
             return;
         };
-        let Some(f) = shown_file(s) else {
+        let Some(f) = shown.get() else {
             untracked(|| diff.set(Load::Failed(String::new())));
             return;
         };
@@ -2930,7 +2990,7 @@ fn move_in_list(s: Screen, pane: Pane, mv: Move) {
                 .iter()
                 .position(|&i| Some(&files.files[i].path) == current.as_ref());
             if let Some(next) = mv.apply(at, picked.len()) {
-                s.file.set(Some(files.files[picked[next]].path.clone()));
+                pick_file(s, files.files[picked[next]].path.clone());
                 scroll_list_to(s.files_list, next);
             }
         }
@@ -3329,6 +3389,78 @@ mod tests {
         assert_eq!(shown.get_untracked(), Some(Item::Uncommitted));
         changes.set(files(3));
         assert_eq!(shown.get_untracked(), Some(Item::Uncommitted));
+    }
+
+    #[test]
+    fn a_reload_with_new_changes_keeps_the_file_shown() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let row = RowKey::Worktree(PathBuf::from("/w/feature"));
+        let key = {
+            let row = row.clone();
+            computed(move || {
+                Some(LoadKey {
+                    row: row.clone(),
+                    folder: PathBuf::from("/w/feature"),
+                    branch: Some("feature".to_owned()),
+                    is_worktree: true,
+                    changes: ChangeSummary::default(),
+                    head: None,
+                    reload: 0,
+                })
+            })
+        };
+        let changed = |paths: &[&str]| -> Vec<ChangedFile> {
+            paths
+                .iter()
+                .map(|p| ChangedFile {
+                    path: (*p).to_owned(),
+                    status: FileStatus::Modified,
+                    added: 1,
+                    deleted: 0,
+                    size_bytes: 1,
+                })
+                .collect()
+        };
+        let loaded = signal(None::<RowKey>);
+        let list = signal(changed(&["old-row.ts"]));
+        let query = signal(String::new());
+        let file = signal(None::<FilePick>);
+        let shown = computed(move || {
+            list.with(|l| {
+                let at = file.with(|f| query.with(|q| choose_file(l, f.as_ref(), q)));
+                at.map(|i| l[i].path.clone())
+            })
+        });
+        keep_file(shown, loaded, key, file);
+        let on_screen = || shown.get_untracked().unwrap();
+        // The files of the row before this one are not recorded.
+        assert_eq!(file.get_untracked(), None);
+
+        batch(|| {
+            list.set(changed(&["session.ts"]));
+            loaded.set(Some(row.clone()));
+        });
+        list.set(changed(&["helpers.ts", "session.ts"]));
+        assert_eq!(on_screen(), "session.ts");
+
+        // The filter shows its first match, unless the user picked the file.
+        query.set("help".to_owned());
+        assert_eq!(on_screen(), "helpers.ts");
+        query.set(String::new());
+        file.set(Some(FilePick {
+            path: "session.ts".to_owned(),
+            by_hand: true,
+        }));
+        query.set("help".to_owned());
+        assert_eq!(on_screen(), "session.ts");
+        query.set(String::new());
+
+        // A picked file that goes does not take the screen when it comes back.
+        list.set(changed(&["helpers.ts"]));
+        assert_eq!(on_screen(), "helpers.ts");
+        list.set(changed(&["a.ts", "helpers.ts", "session.ts"]));
+        assert_eq!(on_screen(), "helpers.ts");
     }
 
     #[test]
