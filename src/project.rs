@@ -2742,8 +2742,9 @@ fn diff_body(ctx: &Ctx, s: Screen, diff: Signal<Load<Diff>>) -> AnyElement {
                     .classes(diff_classes())
                     .component_ref(&s.diff)
                     .on_scroll(move |e: &DiffViewEvent| {
-                        if let DiffViewEvent::Scroll(_, _, size) = e {
+                        if let DiffViewEvent::Scroll(offset, content, size) = e {
                             s.diff_height.set(size.height.0);
+                            stop_at_end(s, offset.y.0, content.height.0 - size.height.0);
                         }
                     })
                     .flex_1(),
@@ -2976,6 +2977,18 @@ fn scroll_diff(s: Screen, mv: Move) {
         Move::Last => f32::MAX / 2.0,
     };
     api.set_scroll_offset(point(Points(0.0), Points(to.max(0.0))));
+}
+
+/// Takes the diff back to its `end` when a reload left it past there, at `y`.
+/// NSH does not stop a glide when the text gets shorter under it: the diff
+/// would go on over blank space until the glide runs out.
+fn stop_at_end(s: Screen, y: f32, end: f32) {
+    let end = end.max(0.0);
+    if y > end + 1.0
+        && let Some(api) = s.diff.api::<DiffViewApi>()
+    {
+        api.set_scroll_offset(point(Points(0.0), Points(end)));
+    }
 }
 
 /// The project screen's keys.
