@@ -102,6 +102,7 @@ pub fn load_project_with(path: &Path, hosts: &Hosts) -> Result<Project, Error> {
                 Worktree {
                     path: wt_path,
                     branch: st.branch,
+                    head: st.head,
                     is_main,
                     changes,
                     sync: st.sync,

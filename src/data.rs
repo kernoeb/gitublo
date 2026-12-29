@@ -435,7 +435,7 @@ pub fn merge(list: &mut Vec<Project>, scanned: Vec<Project>) -> bool {
 }
 
 /// Bump it when `Project` or `MergeRequest` changes shape: an old cache is then ignored.
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 
 /// Open merge requests by project id.
 pub type MergeRequests = HashMap<String, Vec<MergeRequest>>;

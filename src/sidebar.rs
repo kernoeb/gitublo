@@ -853,6 +853,7 @@ mod tests {
             worktrees: vec![gitublo_core::Worktree {
                 path: format!("/code/{name}").into(),
                 branch: Some("main".into()),
+                head: None,
                 is_main: true,
                 changes,
                 sync: None,

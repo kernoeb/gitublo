@@ -3,14 +3,14 @@
 
 use std::cell::Cell;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gitublo_core::{
     BranchBase, ChangeSummary, ChangedFile, Commit, CommitPipelines, CommitStatus, FileStatus,
-    MergeRequest, PipelineStatus, Project, Unpushed, Visibility,
+    MergeRequest, PipelineStatus, Project, Unpushed, Visibility, Worktree,
 };
 use nsh_base::{
     DiffInline, DiffLayout, DiffView, DiffViewApi, DiffViewClasses, DiffViewEvent, diff_view,
@@ -114,6 +114,8 @@ pub(crate) struct BranchRow {
     pub key: RowKey,
     /// None when the HEAD is detached.
     pub branch: Option<String>,
+    /// The folder and commit of a detached HEAD, "pr-18 · 3206b0d".
+    pub detached: Option<String>,
     pub mr: Option<MergeRequest>,
     pub changed: u32,
     pub merged: bool,
@@ -138,7 +140,8 @@ impl BranchRow {
         self.mr.as_ref().map(|m| Badge::Pipeline(m.pipeline))
     }
 
-    /// Whether the filter keeps it: every word in its title, branch or number.
+    /// Whether the filter keeps it: every word in its title, branch, number,
+    /// or the folder and commit of a detached HEAD.
     fn matches(&self, query: &str) -> bool {
         let fields = [
             self.title().to_lowercase(),
@@ -147,12 +150,30 @@ impl BranchRow {
                 .as_ref()
                 .map(MergeRequest::reference)
                 .unwrap_or_default(),
+            self.detached.clone().unwrap_or_default().to_lowercase(),
         ];
         query
             .to_lowercase()
             .split_whitespace()
             .all(|w| fields.iter().any(|f| f.contains(w)))
     }
+}
+
+/// Where a detached HEAD is: its folder and short commit. None on a branch.
+fn detached_place(w: &Worktree, repo: &Path) -> Option<String> {
+    if w.branch.is_some() {
+        return None;
+    }
+    // In `_wt/pr-18/shop`, a worktree of `shop`, the parent folder is the name that differs.
+    let folder = if !w.is_main && w.path.file_name() == repo.file_name() {
+        w.path.parent().and_then(Path::file_name)
+    } else {
+        w.path.file_name()
+    };
+    let folder = folder.map(|f| f.to_string_lossy().into_owned());
+    let sha = w.head.as_ref().map(|h| h.chars().take(7).collect());
+    let parts: Vec<String> = folder.into_iter().chain(sha).collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// The branch list: worktrees first, then branches with an open merge
@@ -165,6 +186,7 @@ pub(crate) fn branch_rows(p: &Project, mrs: &[MergeRequest]) -> Vec<BranchRow> {
         .map(|w| BranchRow {
             key: RowKey::Worktree(w.path.clone()),
             branch: w.branch.clone(),
+            detached: detached_place(w, &p.path),
             mr: w.branch.as_deref().and_then(mr_of),
             changed: changed(&w.changes),
             merged: w.merged,
@@ -180,6 +202,7 @@ pub(crate) fn branch_rows(p: &Project, mrs: &[MergeRequest]) -> Vec<BranchRow> {
             rows.push(BranchRow {
                 key: RowKey::Branch(m.source_branch.clone()),
                 branch: Some(m.source_branch.clone()),
+                detached: None,
                 mr: Some(m.clone()),
                 changed: 0,
                 merged: false,
@@ -194,6 +217,7 @@ pub(crate) fn branch_rows(p: &Project, mrs: &[MergeRequest]) -> Vec<BranchRow> {
         rows.push(BranchRow {
             key: RowKey::Branch(main.clone()),
             branch: Some(main.clone()),
+            detached: None,
             mr: None,
             changed: 0,
             merged: false,
@@ -1003,7 +1027,7 @@ fn reveal_commit(s: Screen) {
     });
 }
 
-fn gone(path: &std::path::Path) -> View {
+fn gone(path: &Path) -> View {
     view().flex_1().child(bar_row()).child(
         view()
             .flex_1()
@@ -1363,7 +1387,9 @@ fn branch_row(s: Screen, r: &BranchRow, own: Option<PipelineStatus>) -> View {
             branch
         }
     });
-    let second = second.or_else(|| r.merged.then(|| "merged".to_owned()));
+    let second = second
+        .or_else(|| r.merged.then(|| "merged".to_owned()))
+        .or_else(|| r.detached.clone());
     let changes = (r.changed > 0).then(|| format!("{} changed", r.changed));
     let handle = element_ref();
     s.branch_refs.with(|m| m.insert(key.clone(), handle));
@@ -3153,6 +3179,41 @@ mod tests {
             short_dir("a-very-long-folder-name/x/"),
             "a-very-long-folder-name/x/"
         );
+    }
+
+    #[test]
+    fn detached_worktrees_show_their_folder_and_commit() {
+        let at = |path: &str, branch: Option<&str>, is_main| Worktree {
+            path: path.into(),
+            branch: branch.map(str::to_owned),
+            head: Some("3206b0d5b8e3e732785b912bf0ab490708ee9968".into()),
+            is_main,
+            changes: ChangeSummary::default(),
+            sync: None,
+            merged: false,
+        };
+        let place = |w: &Worktree| detached_place(w, Path::new("/code/shop"));
+        let nested = at("/code/_wt/pr-18/shop", None, false);
+        assert_eq!(place(&nested).as_deref(), Some("pr-18 · 3206b0d"));
+        let beside = at("/code/shop-fix", None, false);
+        assert_eq!(place(&beside).as_deref(), Some("shop-fix · 3206b0d"));
+        let main = at("/code/shop", None, true);
+        assert_eq!(place(&main).as_deref(), Some("shop · 3206b0d"));
+        assert_eq!(place(&at("/code/shop-fix", Some("fix"), false)), None);
+
+        let row = BranchRow {
+            key: RowKey::Worktree(nested.path.clone()),
+            branch: None,
+            detached: place(&nested),
+            mr: None,
+            changed: 0,
+            merged: false,
+            folder: nested.path.clone(),
+            is_worktree: true,
+        };
+        assert!(row.matches("PR-18"));
+        assert!(row.matches("detached 3206b0d"));
+        assert!(!row.matches("pr-19"));
     }
 
     #[test]

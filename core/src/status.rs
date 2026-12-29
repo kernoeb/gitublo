@@ -16,6 +16,8 @@ pub(crate) struct Status {
     pub branch: Option<String>,
     /// False before the first commit.
     pub has_head: bool,
+    /// The full sha of HEAD. None before the first commit.
+    pub head: Option<String>,
     pub sync: Option<Sync>,
     pub entries: Vec<Entry>,
 }
@@ -52,6 +54,7 @@ pub(crate) fn parse_status(out: &str) -> Status {
         if let Some(h) = rec.strip_prefix("# ") {
             if let Some(v) = h.strip_prefix("branch.oid ") {
                 s.has_head = v != "(initial)";
+                s.head = s.has_head.then(|| v.to_string());
             } else if let Some(v) = h.strip_prefix("branch.head ") {
                 s.branch = (v != "(detached)").then(|| v.to_string());
             } else if h.starts_with("branch.upstream ") {
@@ -274,6 +277,7 @@ mod tests {
 1 D. N... 100644 000000 000000 a b gone.rs\0\
 ? new file.txt\0";
         let s = parse_status(out);
+        assert_eq!(s.head.as_deref(), Some("abc"));
         assert_eq!(s.branch.as_deref(), Some("feat/x"));
         assert_eq!(
             s.sync,
@@ -302,6 +306,7 @@ mod tests {
     #[test]
     fn no_upstream_no_sync() {
         let s = parse_status("# branch.oid (initial)\0# branch.head main\0");
+        assert_eq!(s.head, None);
         assert_eq!(s.sync, None);
         assert!(!s.has_head);
     }

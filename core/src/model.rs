@@ -63,6 +63,8 @@ pub struct Worktree {
     pub path: PathBuf,
     /// None when the HEAD is detached.
     pub branch: Option<String>,
+    /// The full sha of HEAD. None before the first commit.
+    pub head: Option<String>,
     pub is_main: bool,
     pub changes: ChangeSummary,
     pub sync: Option<Sync>,
