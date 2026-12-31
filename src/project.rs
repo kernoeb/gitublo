@@ -118,6 +118,8 @@ pub(crate) struct BranchRow {
     pub detached: Option<String>,
     pub mr: Option<MergeRequest>,
     pub changed: u32,
+    /// Commits its upstream has and it lacks, as far as the last fetch knows.
+    pub behind: u32,
     pub merged: bool,
     /// Where git runs, and what the folder button opens.
     pub folder: PathBuf,
@@ -138,6 +140,14 @@ impl BranchRow {
             return Some(Badge::Merged);
         }
         self.mr.as_ref().map(|m| Badge::Pipeline(m.pipeline))
+    }
+
+    /// "1 behind · 2 changed". A merged branch is there to be removed, not updated.
+    fn counts(&self) -> Option<String> {
+        let behind = (self.behind > 0 && !self.merged).then(|| format!("{} behind", self.behind));
+        let changed = (self.changed > 0).then(|| format!("{} changed", self.changed));
+        let parts: Vec<String> = behind.into_iter().chain(changed).collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
     /// Whether the filter keeps it: every word in its title, branch, number,
@@ -189,6 +199,7 @@ pub(crate) fn branch_rows(p: &Project, mrs: &[MergeRequest]) -> Vec<BranchRow> {
             detached: detached_place(w, &p.path),
             mr: w.branch.as_deref().and_then(mr_of),
             changed: changed(&w.changes),
+            behind: w.sync.map_or(0, |s| s.behind),
             merged: w.merged,
             folder: w.path.clone(),
             is_worktree: true,
@@ -205,6 +216,7 @@ pub(crate) fn branch_rows(p: &Project, mrs: &[MergeRequest]) -> Vec<BranchRow> {
                 detached: None,
                 mr: Some(m.clone()),
                 changed: 0,
+                behind: 0,
                 merged: false,
                 folder: p.path.clone(),
                 is_worktree: false,
@@ -220,6 +232,7 @@ pub(crate) fn branch_rows(p: &Project, mrs: &[MergeRequest]) -> Vec<BranchRow> {
             detached: None,
             mr: None,
             changed: 0,
+            behind: 0,
             merged: false,
             folder: p.path.clone(),
             is_worktree: false,
@@ -1390,7 +1403,7 @@ fn branch_row(s: Screen, r: &BranchRow, own: Option<PipelineStatus>) -> View {
     let second = second
         .or_else(|| r.merged.then(|| "merged".to_owned()))
         .or_else(|| r.detached.clone());
-    let changes = (r.changed > 0).then(|| format!("{} changed", r.changed));
+    let counts = r.counts();
     let handle = element_ref();
     s.branch_refs.with(|m| m.insert(key.clone(), handle));
     let test_id = format!("branch-{}", r.branch.as_deref().unwrap_or("detached"));
@@ -1402,10 +1415,10 @@ fn branch_row(s: Screen, r: &BranchRow, own: Option<PipelineStatus>) -> View {
             .gap(px(8.0))
             .min_w(px(0.0))
             .child(mono(text, 11.0, GREY).truncate().flex_1().min_w(px(0.0)))
-            .child(changes.clone().map(|t| label(t, 11.0, GREY).flex_none()))
+            .child(counts.clone().map(|t| label(t, 11.0, GREY).flex_none()))
     });
     // A row with one line keeps its count on that line.
-    let single_count = line2.is_none().then_some(changes).flatten();
+    let single_count = line2.is_none().then_some(counts).flatten();
     view()
         .element_ref(&handle)
         .flex_row()
@@ -3207,6 +3220,7 @@ mod tests {
             detached: place(&nested),
             mr: None,
             changed: 0,
+            behind: 0,
             merged: false,
             folder: nested.path.clone(),
             is_worktree: true,
@@ -3214,6 +3228,26 @@ mod tests {
         assert!(row.matches("PR-18"));
         assert!(row.matches("detached 3206b0d"));
         assert!(!row.matches("pr-19"));
+    }
+
+    #[test]
+    fn branch_rows_count_commits_behind_and_changed_files() {
+        let row = |behind, changed, merged| BranchRow {
+            key: RowKey::Branch("main".into()),
+            branch: Some("main".into()),
+            detached: None,
+            mr: None,
+            changed,
+            behind,
+            merged,
+            folder: "/code/shop".into(),
+            is_worktree: true,
+        };
+        assert_eq!(row(0, 0, false).counts(), None);
+        assert_eq!(row(1, 0, false).counts().as_deref(), Some("1 behind"));
+        let both = row(1, 2, false).counts();
+        assert_eq!(both.as_deref(), Some("1 behind · 2 changed"));
+        assert_eq!(row(3, 2, true).counts().as_deref(), Some("2 changed"));
     }
 
     #[test]
