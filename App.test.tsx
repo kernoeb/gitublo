@@ -173,7 +173,8 @@ test("the watched folders read both config forms", async () => {
 
 test("the add sheet adds a suggested folder", async () => {
   const app = await open(".", { width: 1440, height: 900, platform: "macos" });
-  if (!firstRun(app.texts())) {
+  const first = firstRun(app.texts());
+  if (!first) {
     await app.waitUntil(() => loaded(app.texts()), { timeout: 30000 });
     await openWatched(app);
     await app.press("id:watched-add");
@@ -183,19 +184,24 @@ test("the add sheet adds a suggested folder", async () => {
   // The recent list names the fixture: only then is this the test home.
   await app.press("id:add-recent");
   await app.waitFor("Projects you worked on this month");
-  await app.waitUntil(() => !app.texts().includes("Looking for recent changes…"), {
-    timeout: 30000,
-  });
-  if (!app.texts().includes("gitublo-add-fixture")) return;
+  // The list may show a moment before its first search starts.
+  try {
+    await app.waitFor("gitublo-add-fixture", { timeout: 10000 });
+  } catch {
+    return; // Not the test home.
+  }
   await app.press("id:recent-back");
   await app.waitFor("id:suggestion-WebstormProjects");
   await app.waitUntil(() => app.texts().includes("1 repository"), { timeout: 10000 });
   await app.press("id:suggestion-WebstormProjects");
   await app.waitFor("Add 1 folder");
   await app.press("id:add-confirm");
-  await app.waitFor("id:watched-sheet");
-  expect(app.texts()).toContain("~/WebstormProjects");
-  await app.press("id:watched-done");
+  // On a first run the add sheet was alone: no sheet to go back to.
+  if (!first) {
+    await app.waitFor("id:watched-sheet");
+    expect(app.texts()).toContain("~/WebstormProjects");
+    await app.press("id:watched-done");
+  }
   await app.waitFor("gitublo-add-fixture", { timeout: 15000 });
 });
 

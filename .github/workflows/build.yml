@@ -256,8 +256,10 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target-package
         run: |
           tools/test-home.sh "$RUNNER_TEMP/gitublo-home"
+          # The runner's own XDG_CONFIG_HOME would hide the test home's config,
+          # and most tests stop early on a first run.
           RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
-            HOME="$RUNNER_TEMP/gitublo-home" nsh test
+            HOME="$RUNNER_TEMP/gitublo-home" XDG_CONFIG_HOME="$RUNNER_TEMP/gitublo-home/.config" nsh test
 
       # Writes .nsh/out/Gitublo.tar.gz, a .deb that pulls GTK 4 and WebKitGTK with
       # it, and the archive the app updates from.
