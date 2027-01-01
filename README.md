@@ -53,7 +53,7 @@ These are single runs on one machine, not a lab benchmark.
 
 ## Install
 
-Download the latest build from [Releases](https://github.com/kernoeb/gitublo/releases): `Gitublo-<version>-macos-arm64.zip` for Apple silicon Macs, a `.deb` for Debian and Ubuntu (`sudo apt install ./gitublo-<version>-amd64.deb`), or `Gitublo-<version>-linux-x86_64.tar.gz` for other Linux distributions, which need GTK 4.14+ and WebKitGTK 6.0.
+Download the latest build from [Releases](https://github.com/kernoeb/gitublo/releases): `Gitublo-<version>-macos-arm64.zip` for Apple silicon Macs, a `.deb` for Debian and Ubuntu (`sudo apt install ./gitublo-<version>-amd64.deb`), or `Gitublo-<version>-linux-x86_64.tar.gz` for other Linux distributions, which need GTK 4.14+.
 
 The Mac app is not notarised (no paid Apple developer account), so macOS blocks it on first launch. Unzip it, move it to Applications, then remove the quarantine flag once:
 
