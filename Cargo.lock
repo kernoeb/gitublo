@@ -1446,7 +1446,7 @@ dependencies = [
 
 [[package]]
 name = "gitublo-core"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "chrono",
  "gix",
@@ -3166,7 +3166,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-app-gitublo"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "env_logger",
  "gitublo-core",

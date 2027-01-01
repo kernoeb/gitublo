@@ -37,7 +37,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set version from tag
+      - name: Version
         id: version
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -51,15 +51,17 @@ jobs:
             release) tag="$RELEASE_TAG" ;;
             push) [ "$REF_TYPE" = tag ] && tag="$REF_NAME" ;;
           esac
+          # An installed app compares this version with the latest release.
+          version="$(jq -r .version nsh.json)"
           if [ -n "$tag" ]; then
-            version="${tag#v}"
+            if [ "$tag" != "v$version" ]; then
+              echo "::error::The tag is $tag, but nsh.json says $version"
+              exit 1
+            fi
             zip="Gitublo-$tag-macos-arm64.zip"
           else
-            # A "g" keeps it semver: an all-digit hash with a leading zero is not.
-            version="0.0.0-g${SHA:0:7}"
             zip="Gitublo-${SHA:0:7}-macos-arm64.zip"
           fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "zip=$zip" >> "$GITHUB_OUTPUT"
           echo "update=Gitublo-$version-macos-aarch64.tar.gz" >> "$GITHUB_OUTPUT"
@@ -137,7 +139,7 @@ jobs:
           CARGO_PROFILE_RUNNER_LTO: ${{ (github.ref_type == 'tag' || github.event_name == 'release') && 'fat' || 'off' }}
           CARGO_PROFILE_RUNNER_CODEGEN_UNITS: ${{ (github.ref_type == 'tag' || github.event_name == 'release') && '1' || '16' }}
         run: |
-          nsh package --target macos --app-version "$VERSION" --sign "${SIGN:--}"
+          nsh package --target macos --sign "${SIGN:--}"
           mv ".nsh/out/$UPDATE" .
           codesign -d -r- .nsh/out/Gitublo.app
 
@@ -172,7 +174,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set version from tag
+      - name: Version
         id: version
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -186,17 +188,19 @@ jobs:
             release) tag="$RELEASE_TAG" ;;
             push) [ "$REF_TYPE" = tag ] && tag="$REF_NAME" ;;
           esac
+          # An installed app compares this version with the latest release.
+          version="$(jq -r .version nsh.json)"
           if [ -n "$tag" ]; then
-            version="${tag#v}"
+            if [ "$tag" != "v$version" ]; then
+              echo "::error::The tag is $tag, but nsh.json says $version"
+              exit 1
+            fi
             tar="Gitublo-$tag-linux-x86_64.tar.gz"
             deb="gitublo-$tag-amd64.deb"
           else
-            # A "g" keeps it semver: an all-digit hash with a leading zero is not.
-            version="0.0.0-g${SHA:0:7}"
             tar="Gitublo-${SHA:0:7}-linux-x86_64.tar.gz"
             deb="gitublo-${SHA:0:7}-amd64.deb"
           fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "tar=$tar" >> "$GITHUB_OUTPUT"
           echo "deb=$deb" >> "$GITHUB_OUTPUT"
           echo "update=Gitublo-$version-linux-x86_64.tar.gz" >> "$GITHUB_OUTPUT"
@@ -268,7 +272,7 @@ jobs:
           CARGO_PROFILE_RUNNER_LTO: ${{ (github.ref_type == 'tag' || github.event_name == 'release') && 'fat' || 'off' }}
           CARGO_PROFILE_RUNNER_CODEGEN_UNITS: ${{ (github.ref_type == 'tag' || github.event_name == 'release') && '1' || '16' }}
         run: |
-          nsh package --target linux --format deb --app-version "$VERSION"
+          nsh package --target linux --format deb
           mv .nsh/out/*.deb "$DEB"
           mv ".nsh/out/$UPDATE" .
           if [ -f .nsh/out/Gitublo.tar.gz ]; then
@@ -363,9 +367,6 @@ jobs:
           MAC: ${{ needs.macos.outputs.update }}
           LINUX: ${{ needs.linux.outputs.update }}
         run: |
-          # The manifest's version comes from nsh.json, which stays at 0.1.0.
-          mkdir entry
-          jq --arg version "${TAG#v}" '.version = $version' nsh.json > entry/nsh.json
           shopt -s nullglob
           previous=()
           for archive in previous/*; do
@@ -376,7 +377,6 @@ jobs:
             --notes CHANGES.md \
             --key "$RUNNER_TEMP/update.secret" \
             --base-url "https://github.com/$GH_REPO/releases/download/$TAG" \
-            --entry entry \
             -o manifest
           ls -l manifest
 
